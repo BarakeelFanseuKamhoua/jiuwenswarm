@@ -40,6 +40,9 @@ from jiuwenswarm.common.schema.designer_graph import (
     utc_now_ms,
 )
 from jiuwenswarm.server.runtime.designer.pipeline.content_language import node_task
+from jiuwenswarm.server.runtime.designer.pipeline.wardrobe_delta import (
+    wardrobe_delta_from_shot,
+)
 from jiuwenswarm.server.runtime.designer.skills_loader import attach_skills_metadata
 
 _MAX_SPLIT_CHARS = 12
@@ -1633,6 +1636,7 @@ def build_smart_video_graph(
             "cast_names": focus_names,
             "identity_refs": identity_refs,
             "costume_lock": costume_lock,
+            "wardrobe_delta": wardrobe_delta_from_shot(shot, characters) or None,
             "positioning_lock": staging.get("positioning_lock"),
             "action_lock": staging.get("action_lock"),
             "relationship_lock": staging.get("relationship_lock"),
