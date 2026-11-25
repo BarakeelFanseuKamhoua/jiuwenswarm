@@ -100,7 +100,96 @@ def test_a_wardrobe_delta_still_reaches_the_clip() -> None:
 
     prompt = compose_practice_prompt(cfg=cfg, graph=_graph(), action="Maya wraps the shawl.")
 
-    assert "now wearing Grandma's shawl" in prompt
+    assert "now wearing Grandma's shawl over her dress" in prompt
+
+
+def test_a_wardrobe_delta_is_rendered_once() -> None:
+    cfg = _cfg(wardrobe_delta={"char_2": "now wearing Grandma's shawl over her dress"})
+
+    prompt = compose_practice_prompt(cfg=cfg, graph=_graph(), action="Maya wraps the shawl.")
+
+    assert "wearing now wearing" not in prompt
+
+
+def test_a_wardrobe_delta_without_a_lead_reads_as_now_wearing() -> None:
+    cfg = _cfg(wardrobe_delta={"char_2": "Grandma's wool shawl"})
+
+    prompt = compose_practice_prompt(cfg=cfg, graph=_graph(), action="Maya wraps the shawl.")
+
+    assert "now wearing Grandma's wool shawl" in prompt
+
+
+def test_an_unplated_character_keeps_the_wardrobe_in_a_mixed_shot() -> None:
+    cfg = _cfg(
+        character_node_ids=["n_character_1"],
+        reference_binding={"cast": {"char_1": 1}, "extra": [], "scene": 3, "unbound": ["char_2"]},
+    )
+
+    prompt = compose_practice_prompt(cfg=cfg, graph=_graph(), action="Grandma lifts her glass.")
+
+    # The plated character binds the sheet; the plate-less one still needs words.
+    assert "burgundy turtleneck" not in prompt
+    assert "goose-yellow knit dress" in prompt
+
+
+def test_the_gate_allows_restated_wardrobe_for_a_plate_less_character() -> None:
+    cfg = _cfg(
+        character_node_ids=["n_character_1"],
+        reference_binding={"cast": {"char_1": 1}, "extra": [], "scene": 3, "unbound": ["char_2"]},
+    )
+
+    reasons = prompt_respects_practice(
+        "Image 1 is Grandma, and the scene is as in Image 3. "
+        "Maya from Image 2, wearing a goose-yellow knit dress, sits near the table.",
+        cfg=cfg,
+        graph=_graph(),
+    )
+
+    assert "wardrobe_restated" not in reasons
+
+
+def test_the_director_cast_state_becomes_the_shot_wardrobe_delta() -> None:
+    from jiuwenswarm.server.runtime.designer.pipeline.wardrobe_delta import (
+        wardrobe_delta_from_shot,
+    )
+
+    characters = [
+        {"id": "char_1", "name": "Grandma", "identity_attrs": {"wardrobe": "grey wool coat"}}
+    ]
+    unchanged = {"cast_states": {"char_1": {"wardrobe": "grey wool coat"}}}
+    changed = {"cast_states": {"char_1": {"wardrobe": "red rain poncho"}}}
+
+    assert wardrobe_delta_from_shot(unchanged, characters) == {}
+    assert wardrobe_delta_from_shot(changed, characters) == {"char_1": "red rain poncho"}
+
+
+def test_a_replaced_character_sheet_leaves_no_old_appearance_in_the_prompt() -> None:
+    from jiuwenswarm.server.runtime.designer.handlers.clip import build_clip_prompt
+
+    cfg = _cfg(
+        identity_refs={
+            "character_node_ids": ["n_character_1", "n_character_2"],
+            "character_ids": ["char_1", "char_2"],
+            "cast_names": ["Grandma", "Maya"],
+        }
+    )
+    node = {"id": "n_clip_1", "type": "video", "config": cfg}
+    graph = {
+        "nodes": [node],
+        "edges": [],
+        "metadata": {
+            "script_analysis": {
+                "clips": [{"clip_index": 1, "action": "Grandma lifts her glass."}]
+            }
+        },
+    }
+
+    prompt = build_clip_prompt(graph, node, None)
+
+    assert "Grandma" in prompt
+    # The stale lock is what a replaced sheet used to leak into the call.
+    assert "burgundy turtleneck" not in prompt
+    assert "goose-yellow knit dress" not in prompt
 
 
 def test_the_gate_and_the_composer_use_one_budget() -> None:
@@ -121,6 +210,16 @@ def test_trimming_cuts_whole_sentences_and_reports_them() -> None:
 
     assert fitted == "First sentence stays. Second sentence stays."
     assert dropped == ["Third sentence goes."]
+
+
+def test_trimming_stops_at_the_first_sentence_that_does_not_fit() -> None:
+    text = "First stays. This middle sentence is much too long to fit. End."
+
+    fitted, dropped = fit_prompt_to_budget(text, len("First stays. End.") + 1)
+
+    # A short tail must not survive an action sentence that was cut.
+    assert fitted == "First stays."
+    assert dropped == ["This middle sentence is much too long to fit.", "End."]
 
 
 def test_a_composed_prompt_never_exceeds_the_budget() -> None:
