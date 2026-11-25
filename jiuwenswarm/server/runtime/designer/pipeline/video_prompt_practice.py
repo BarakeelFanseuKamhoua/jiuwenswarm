@@ -67,6 +67,7 @@ _PHRASES: dict[str, dict[str, str]] = {
         "offscreen_wearing": ", wearing {wardrobe},",
         "cast_from": "{who} from {image_word}",
         "cast_wearing": "wearing {wardrobe}",
+        "cast_now_wearing": "now wearing {wardrobe}",
         "turnaround_refs": (
             "{images}: each is one person shown from the front, side, and back, with a head close-up; "
             "draw that person once in the shot."
@@ -108,6 +109,7 @@ _PHRASES: dict[str, dict[str, str]] = {
         "offscreen_wearing": "（身穿{wardrobe}）",
         "cast_from": "{who}（{image_word}）",
         "cast_wearing": "身穿{wardrobe}",
+        "cast_now_wearing": "此时身穿{wardrobe}",
         "turnaround_refs": "{images} 各是一个人的正面、侧面、背面三视图加头部特写，镜头里每人只出现一次。",
         "group_variation": "组内每个人的手势、节奏与注意力各不相同，没有两个人是同一姿势。",
         "cast_seat": "{seat}，位于 {scene_word} 的场景中",
@@ -569,7 +571,9 @@ def split_sentences(text: str) -> list[str]:
 def fit_prompt_to_budget(text: str, budget: int | None = None) -> tuple[str, list[str]]:
     """Trim a prompt at sentence boundaries, never mid-word, and say what was lost.
 
-    Sentences keep their order; the tail is dropped when the budget is exhausted.
+    Sentences keep their order. The first sentence that does not fit ends the
+    prompt: everything from there on is dropped, so a later short sentence can
+    never jump back in after an action or camera line was lost.
     Returns (prompt, dropped_sentences).
     """
     limit = int(budget or resolve_clip_prompt_budget())
@@ -579,14 +583,14 @@ def fit_prompt_to_budget(text: str, budget: int | None = None) -> tuple[str, lis
     parts = split_sentences(text)
     kept: list[str] = []
     size = 0
-    dropped: list[str] = []
     cjk = any("\u4e00" <= ch <= "\u9fff" for ch in text[:200])
     joiner = "" if cjk else " "
-    for part in parts:
+    dropped: list[str] = []
+    for index, part in enumerate(parts):
         piece = part if not kept else joiner + part
         if size + len(piece) > limit:
-            dropped.append(part.strip())
-            continue
+            dropped = [tail.strip() for tail in parts[index:]]
+            break
         kept.append(part)
         size += len(piece)
     if not kept:
@@ -1027,6 +1031,63 @@ def _turnaround_cast(graph: dict[str, Any] | None) -> set[str]:
     return found
 
 
+_DELTA_LEADS = (
+    "now wearing ",
+    "now wears ",
+    "now in ",
+    "wearing ",
+    "身穿",
+    "穿着",
+    "现在穿着",
+    "此时身穿",
+)
+
+
+def garment_clause(text: str) -> str:
+    """The garment part of a wardrobe delta: "now wearing a shawl" -> "a shawl"."""
+    value = " ".join(str(text or "").split())
+    folded = value.casefold()
+    for lead in _DELTA_LEADS:
+        if folded.startswith(lead.casefold()):
+            return value[len(lead) :].strip(" ,，;；")
+    return value.strip(" ,，;；")
+
+
+def _plated_tokens(cfg: dict[str, Any], graph: dict[str, Any] | None, tokens: list[str]) -> set[str]:
+    """Tokens whose character sheet is attached to this call.
+
+    The reference binding knows the real slot of every attached sheet, so it is
+    the authority; a shot without a binding falls back to the node's declared
+    sheets (all on-screen cast share them).
+    """
+    binding = cfg.get("reference_binding") if isinstance(cfg.get("reference_binding"), dict) else {}
+    cast_slots = binding.get("cast") if isinstance(binding.get("cast"), dict) else {}
+    if cast_slots:
+        plated: set[str] = set()
+        for cid in cast_slots:
+            key = str(cid or "").strip()
+            if not key:
+                continue
+            plated.add(key.casefold())
+            name = _name_for_id(key, graph)
+            if name:
+                plated.add(name.casefold())
+        return plated
+    plates = list(cfg.get("character_node_ids") or [])
+    if not plates:
+        identity = cfg.get("identity_refs") if isinstance(cfg.get("identity_refs"), dict) else {}
+        plates = list(identity.get("character_node_ids") or [])
+    if not plates:
+        return set()
+    out: set[str] = set()
+    for token in tokens:
+        out.add(str(token).casefold())
+        name = _name_for_id(str(token), graph)
+        if name:
+            out.add(name.casefold())
+    return out
+
+
 def _story_cast_sentence(
     *,
     who: str,
@@ -1039,6 +1100,7 @@ def _story_cast_sentence(
     visibility: str = "full",
     lang: str = "en",
     group: bool = False,
+    wardrobe_now: bool = False,
 ) -> str:
     """One cast member in positive story form (no negatives, no genre examples).
 
@@ -1048,7 +1110,8 @@ def _story_cast_sentence(
     zh = lang == "zh"
     bits = [phrase(_PHRASES, lang, "cast_from", who=who, image_word=image_word)]
     if wardrobe:
-        bits.append(phrase(_PHRASES, lang, "cast_wearing", wardrobe=wardrobe))
+        key = "cast_now_wearing" if wardrobe_now else "cast_wearing"
+        bits.append(phrase(_PHRASES, lang, key, wardrobe=wardrobe))
     if visibility == "full":
         if seat:
             bits.append(phrase(_PHRASES, lang, "cast_seat", seat=seat, scene_word=scene_word))
@@ -1156,21 +1219,14 @@ def compose_practice_prompt(
     turnaround = _turnaround_cast(graph)
     # A character sheet is drawn from the wardrobe lock and shows it from several
     # angles, so restating it in words only creates a second, weaker source of
-    # truth. Wardrobe prose is kept only when no sheet is attached for that person.
-    plates = {
-        str(x).strip()
-        for x in (
-            list(cfg.get("character_node_ids") or [])
-            + list((cfg.get("identity_refs") or {}).get("character_node_ids") or [])
-        )
-        if str(x).strip()
-    }
+    # truth. Wardrobe prose is kept only for a person whose sheet is not attached.
+    plated = _plated_tokens(cfg, graph, tokens)
     wardrobe_delta = (
         cfg.get("wardrobe_delta") if isinstance(cfg.get("wardrobe_delta"), dict) else {}
     )
     delta_by_name: dict[str, str] = {}
     for key, value in wardrobe_delta.items():
-        text_value = str(value or "").strip()
+        text_value = garment_clause(str(value or ""))
         if not text_value:
             continue
         token_key = str(key or "").strip()
@@ -1190,12 +1246,14 @@ def compose_practice_prompt(
             or delta_by_name.get(who.casefold())
             or ""
         )
-        wardrobe = booked or ("" if plates else _wardrobe_for(token, cfg, graph, lang))
+        has_plate = str(token).casefold() in plated or who.casefold() in plated
+        wardrobe = booked or ("" if has_plate else _wardrobe_for(token, cfg, graph, lang))
         sentences.append(
             _story_cast_sentence(
                 who=who,
                 image_word=_image_word(index, family),
                 wardrobe=wardrobe,
+                wardrobe_now=bool(booked),
                 seat=_seat_for(token, cfg, graph, lang),
                 doing=_action_for(token, cfg, graph, action),
                 scene_word=scene_word,
@@ -1493,9 +1551,23 @@ def prompt_respects_practice(
     ):
         reasons.append("missing_wardrobe_lock")
     # With sheets attached, an outfit described in words is a second version of the
-    # wardrobe the plates already show. A stated delta ("now wearing …") is fine.
+    # wardrobe the plates already show. A stated delta ("now wearing …") is fine,
+    # and so is the wardrobe of a person whose own sheet is not attached.
     if plates and _restates_wardrobe(text):
-        reasons.append("wardrobe_restated")
+        on_tokens = [
+            str(x).strip()
+            for x in (
+                cfg.get("on_screen")
+                or (cfg.get("occupancy") or {}).get("must_appear")
+                or cfg.get("character_ids")
+                or []
+            )
+            if str(x).strip()
+        ]
+        plated = _plated_tokens(cfg, graph, on_tokens)
+        unplated = [n for n in on_screen_names(cfg, graph) if n.casefold() not in plated]
+        if not unplated:
+            reasons.append("wardrobe_restated")
     # A stated speech line must reach the clip verbatim, or the shot loses its line.
     speech = str(cfg.get("speech_line") or "").strip()
     if speech and cfg.get("include_speech") is not False:
