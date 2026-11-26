@@ -205,7 +205,11 @@ async def read_node_context(shot_ticket: Any) -> dict[str, Any]:
 
 
 def _context_packet(env: dict[str, Any], node: dict[str, Any]) -> dict[str, Any]:
-    from jiuwenswarm.common.schema.designer_graph import node_config, node_pipeline
+    from jiuwenswarm.common.schema.designer_graph import (
+        NODE_ROLE_CLIP,
+        node_config,
+        node_pipeline,
+    )
 
     node_id = str(node.get("id") or "")
     ctx = _execution_context(env, node_id)
@@ -232,7 +236,11 @@ def _context_packet(env: dict[str, Any], node: dict[str, Any]) -> dict[str, Any]
         "approved_text": approved or None,
         "upstream_outputs": _upstream_outputs(ctx, node),
         "storyboard_row": _storyboard_row(ctx, node),
-        "locks": _locks(cfg, meta),
+        "locks": _locks(
+            cfg,
+            meta,
+            clip_plates=_clip_plates(cfg) if pipeline == NODE_ROLE_CLIP else (False, False),
+        ),
         "continuity": _continuity(cfg, meta),
         "reference_bindings": _reference_bindings(ctx, node),
         "prompt_limit": _prompt_limit(kind),
@@ -270,15 +278,59 @@ def _storyboard_row(ctx: Any, node: dict[str, Any]) -> dict[str, Any] | None:
     return {"clip_index": index, **dict(shot)}
 
 
-def _locks(cfg: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
-    """Graph-level ``*_lock`` entries overlaid by the node's own."""
+# A clip's visual authority is the attached character/scene sheets: they already
+# show face, wardrobe and the room, so a second copy in words only gives the
+# video model a weaker source to drift from. Story locks (positioning, action,
+# relationship, crowd) are never withheld — a shot still needs them.
+def _clip_plates(cfg: dict[str, Any]) -> tuple[bool, bool]:
+    """(character sheets attached, scene sheet attached) for this clip."""
+    identity = cfg.get("identity_refs") if isinstance(cfg.get("identity_refs"), dict) else {}
+
+    def _present(key: str) -> bool:
+        for source in (cfg, identity):
+            value = source.get(key)
+            if isinstance(value, (list, tuple)):
+                if any(str(item).strip() for item in value):
+                    return True
+            elif str(value or "").strip():
+                return True
+        return False
+
+    characters = _present("character_node_ids")
+    scene = _present("scene_node_id") or _present("master_scene_node_id")
+    return characters, scene
+
+
+def _locks(
+    cfg: dict[str, Any],
+    meta: dict[str, Any],
+    *,
+    clip_plates: tuple[bool, bool] = (False, False),
+) -> dict[str, Any]:
+    """Graph-level ``*_lock`` entries overlaid by the node's own.
+
+    For a clip, a drawn sheet carries the fact it would otherwise repeat: the
+    character sheet shows face and wardrobe, the scene sheet shows the room.
+    A clip with no sheet keeps every lock — words are its only authority.
+    """
+    character_plate, scene_plate = clip_plates
+    hidden: set[str] = set()
+    if character_plate:
+        hidden |= {"costume_lock", "wardrobe_lock"}
+    if scene_plate:
+        hidden.add("spatial_lock")
+    if character_plate or scene_plate:
+        hidden |= {"style_lock", "time_of_day_lock"}
     locks: dict[str, Any] = {}
     for source in (meta, cfg):
         for key, value in source.items():
-            if key.endswith("_lock") and key != "continuity_lock" and value:
-                locks[key] = value
+            if not key.endswith("_lock") or key == "continuity_lock" or not value:
+                continue
+            if key in hidden:
+                continue
+            locks[key] = value
     specs = str(meta.get("production_specs") or "").strip()
-    if specs:
+    if specs and not (character_plate or scene_plate):
         locks["production_specs"] = specs
     return locks
 
