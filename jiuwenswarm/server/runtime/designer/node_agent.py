@@ -1227,7 +1227,8 @@ class DesignerGraphToolkit:
         overrides = video_generation_overrides(cfg, graph, ref_files)
         from jiuwenswarm.server.runtime.designer.pipeline.scene_continuity import scene_staging
 
-        staging = await scene_staging(self.ctx, node, text)
+        scene_image = next((slot.path for slot in slots if slot.role == "scene"), None)
+        staging = await scene_staging(self.ctx, node, text, scene_image)
         text = apply_wan_call_locks(
             text,
             scene_staging=staging,

@@ -83,11 +83,11 @@ async def test_frames_and_new_shot_reach_canvas_model(monkeypatch):
     monkeypatch.setattr(continuity, "frame_sheet", lambda path: b"frames")
     model = AsyncMock(return_value={"ok": True, "text": "Mara stands behind the bench."})
     monkeypatch.setattr(model_tools, "call_model_tool", model)
-    text = await continuity.scene_staging(SimpleNamespace(graph=graph), nodes[2], "Track the doorway")
+    text = await continuity.scene_staging(SimpleNamespace(graph=graph), nodes[2], "Track the doorway", scene_image="hall.jpg")
     assert text == "Mara stands behind the bench."
     args = model.await_args.kwargs
     assert args["prompt"] == "Track the doorway"
-    assert args["images"] == ["data:image/jpeg;base64,ZnJhbWVz"]
+    assert args["images"] == ["data:image/jpeg;base64,ZnJhbWVz", "hall.jpg"]
     assert args["preferred_model"] == "canvas-vision"
 
 
@@ -113,3 +113,19 @@ def test_user_edit_and_dialogue_survive_visual_staging():
 def test_clip_role_on_still_image_does_not_schedule_video_handoff():
     still = {**clip(1, "hall"), "type": "image"}
     assert continuity.scene_predecessors({"nodes": [still, clip(2, "hall")]}) == {}
+
+
+def test_visual_rewrite_replaces_conflicting_generated_draft():
+    from jiuwenswarm.server.runtime.designer.pipeline.wan_call_locks import apply_wan_call_locks
+    sent = apply_wan_call_locks("Old camera looks at the board.", scene_staging="From the board, face the window.")
+    assert sent == "From the board, face the window."
+
+
+def test_scene_master_layout_reaches_image_call_once():
+    from jiuwenswarm.server.runtime.designer.pipeline.wan_call_locks import apply_image_call_locks
+    cfg = {"is_scene_master": True}
+    sent = apply_image_call_locks("A chapel with a blue door.", cfg=cfg)
+    assert "BEHIND the original camera" in sent
+    assert apply_image_call_locks(sent, cfg=cfg) == sent
+    assert apply_image_call_locks("One frontal elevation", cfg={"user_edit_prompt": "One frontal elevation",
+                                 "is_scene_master": True}) == "One frontal elevation"

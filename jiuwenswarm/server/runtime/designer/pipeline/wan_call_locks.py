@@ -54,6 +54,19 @@ def apply_image_call_locks(
 
     user_text = resolve_user_origin_prompt(cfg_map, "")
     text = user_text or str(prompt or "").strip()
+    if cfg_map.get("is_scene_master") and not cfg_map.get("composed_scene") and not user_text:
+        layout = (
+            "Location reference sheet: FOUR DISTINCT camera bearings in a 2-by-2 grid. "
+            "Top left looks straight ahead at the main landmark. Top right rotates clockwise "
+            "90 degrees to the right-hand wall or landscape. Bottom left rotates 180 degrees "
+            "to reveal what was BEHIND the original camera. Bottom right faces the left-hand "
+            "wall, 270 degrees from the first view. The four shots share a single camera position. "
+            "Each wide lens covers slightly more than a quarter turn: show adjoining landmarks at "
+            "the edges, and a DIFFERENT central landmark in every panel. Keep fixtures and light "
+            "in the same physical places. Use the following scene description for contents and style."
+        )
+        if layout not in text:
+            text = f"{layout}\n\n{text}"
     if text:
         # Stamp last_* with what we send; keep durable user surfaces intact.
         _stamp_sent_prompt(
@@ -126,12 +139,12 @@ def apply_wan_call_locks(
 
     cfg_map = cfg if isinstance(cfg, dict) else {}
     user_text = resolve_user_origin_prompt(cfg_map)
-    candidate = user_text or prompt
+    candidate = user_text or scene_staging or prompt
     if not isinstance(candidate, str) or not candidate.strip():
         raise ValueError("Video prompt must be a non-empty string")
     # Remove only a previously stamped binding, then render the actual attach order.
     candidate = strip_reference_binding(candidate, cfg_map)
-    if scene_staging:
+    if scene_staging and user_text:
         candidate = f"{candidate.rstrip()}\n\n{scene_staging}"
     prepared = prepare_video_prompt(candidate, cfg=cfg_map, graph=graph)
     if slots is not None:

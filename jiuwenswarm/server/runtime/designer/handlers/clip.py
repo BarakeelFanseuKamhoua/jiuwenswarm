@@ -745,7 +745,8 @@ class ClipNodeHandler:
         )
         from jiuwenswarm.server.runtime.designer.pipeline.scene_continuity import scene_staging
 
-        staging = await scene_staging(ctx, node, prompt)
+        scene_image = next((slot.path for slot in slots if slot.role == 'scene'), None)
+        staging = await scene_staging(ctx, node, prompt, scene_image)
         prompt = apply_wan_call_locks(
             prompt,
             scene_staging=staging,

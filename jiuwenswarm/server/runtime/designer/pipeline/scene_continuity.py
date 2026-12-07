@@ -99,7 +99,9 @@ def frame_sheet(video: Path) -> bytes:
     return out.getvalue()
 
 
-async def scene_staging(ctx: NodeExecutionContext, node: DesignerGraphNode, prompt: str) -> str:
+async def scene_staging(
+    ctx: NodeExecutionContext, node: DesignerGraphNode, prompt: str, scene_image: Path | None = None,
+) -> str:
     parent = scene_predecessors(ctx.graph).get(node["id"])
     if not parent:
         return ""
@@ -113,36 +115,50 @@ async def scene_staging(ctx: NodeExecutionContext, node: DesignerGraphNode, prom
     config = resolve_vision_config()
     jpeg = await asyncio.to_thread(frame_sheet, paths[0])
     uri = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+    images = [uri]
+    if scene_image is not None:
+        images.append(str(scene_image))
     system = (
-        "You are the next shot's continuity supervisor. The grid samples the preceding "
-        "clip of this scene in reading order. The last filled cell is its ending. "
-        "Write up to three sentences staging the opening of the supplied next shot. "
-        "Track each visible person's last position relative to fixed landmarks and other people, "
-        "facing, clothes, held props, entries, exits and partial occlusion. Translate those "
-        "world positions into the requested new camera angle. Distinguish leaving the room "
-        "from leaving the frame. Honor planned movement, cast, camera and character cards. "
-        "Omit uncertain details, dialogue, grid terminology and repeated action. "
-        "Use the next shot's language. Return only the staging prose."
+        "You direct the next shot of a film. Image one samples the actual prior clip in reading order; "
+        "the last occupied cell is its ending. If present, image two is the same location's scene card. "
+        "Use fixed landmarks in both images to locate the camera, entrances, objects, actors and crowd. "
+        "Rewrite the supplied shot as ONE self-contained video prompt in its original language. Begin "
+        "with the exact new camera position, viewing direction and visible landmarks. For a reverse, "
+        "describe what lies behind the old camera; a tighter crop of the former view is insufficient. "
+        "With a location sheet, use the matching facing view and render a single continuous full frame. "
+        "Keep each visible actor and prop anchored in the world as screen directions change. Distinguish "
+        "an exit from a crop or occlusion; retain any background people visible from the new angle. "
+        "Keep partial bodies hidden behind the specified landmark. Preserve object color, condition, "
+        "quantity and who holds each item, until the requested action actually changes it. "
+        "Preserve age, clothes, style, audio and exact dialogue of the authored next shot. Do not add "
+        "speakers or repeat earlier actions. Include the intended action and ending as well as the "
+        "opening. Return only concise, filmable prose. Use uncertain details only if the brief supplies them."
     )
+    from jiuwenswarm.server.runtime.designer.pipeline.video_prompt_practice import resolve_user_origin_prompt
+
+    if resolve_user_origin_prompt(node.get("config") or {}):
+        system += (
+            " The shot text is a user edit and will be sent verbatim. For this edit return just "
+            "one complementary sentence on opening blocking, in the same language."
+        )
     if config is None:
         from jiuwenswarm.server.runtime.designer.model_tools import (
             call_model_tool, model_text_or_raise, preferred_designer_model_ref,
         )
         result = await call_model_tool(
-            system=system, prompt=prompt, images=[uri],
+            system=system, prompt=prompt, images=images,
             preferred_model=preferred_designer_model_ref(ctx.graph),
         )
         return model_text_or_raise(result)
+    from jiuwenswarm.server.runtime.designer.model_tools import vision_user_content
+
     async with AsyncOpenAI(api_key=config.api_key, base_url=config.base_url, max_retries=0,
                            timeout=120) as client:
         completion = await client.chat.completions.create(
             model=config.model,
             messages=[
                 {"role": "system", "content": system},
-                {"role": "user", "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": uri}},
-                ]},
+                {"role": "user", "content": vision_user_content(prompt, images)},
             ],
         )
     staging = (completion.choices[0].message.content or "").strip()
