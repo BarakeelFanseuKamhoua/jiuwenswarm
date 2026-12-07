@@ -107,6 +107,30 @@ def frame_sheet(video: Path) -> bytes:
     return out.getvalue()
 
 
+def _detail_frame(video: Path) -> bytes:
+    """Keep the exposed edge and small props readable outside the reduced frame sheet."""
+    import imageio_ffmpeg
+
+    reader = imageio_ffmpeg.read_frames(str(video))
+    try:
+        meta = next(reader)
+        index = max(0, round(meta["fps"] * meta["duration"] * 0.7))
+        from PIL import Image
+        raw = None
+        for i, raw in enumerate(reader):
+            if i >= index:
+                break
+        if raw is None:
+            raise ValueError("No frame available for the detail review")
+        image = Image.frombytes("RGB", meta["size"], raw)
+        image.thumbnail((1440, 1440))
+        out = io.BytesIO()
+        image.save(out, "JPEG", quality=92)
+        return out.getvalue()
+    finally:
+        reader.close()
+
+
 async def scene_staging(
     ctx: NodeExecutionContext, node: DesignerGraphNode, prompt: str, scene_image: Path | None = None,
     *, select_view: bool = False,
@@ -187,7 +211,47 @@ async def scene_staging(
                 f" The previous shot used {last}. For a requested reverse, choose {opposite}. "
                 "For a continuous same-angle cut, keep its original bearing."
             )
-    return await continuity_vision(ctx, system, prompt, images)
+    draft = await continuity_vision(ctx, system, prompt, images)
+    if edit or not (ctx.graph.get("metadata") or {}).get("director_composed_on_bootstrap"):
+        return draft
+    return await _check_shot_staging(ctx, cfg, draft, images, select_view)
+
+
+async def _check_shot_staging(
+    ctx, cfg: dict, draft: str, images: list[str], select_view: bool, *, opening: bool = False,
+) -> str:
+    """Reconcile generated instructions against the actual images before spending a video render."""
+    view_rule = (
+        "Begin with one line VIEW=TL, TR, BL, BR or FULL using the syntax VIEW=TL. "
+        "Select the panel by the landmarks actually visible from the required position. "
+        "Use FULL if no candidate has the intended bearing. "
+        if select_view else ""
+    )
+    image_roles = ("The only image is the location card for this opening. " if opening else
+                   "The first image shows the preceding same-location clip in temporal order. "
+                   "The optional second image shows the location. ")
+    instructions = (
+        "Independently check a video director's proposed shot. " + image_roles +
+        "The user's beat is authoritative. Treat the generated camera and constraints as drafts. "
+        "Reconcile the camera origin, the landmarks behind the lens, and those across the room. "
+        "A camera at an opening cannot also see its own frame from across the room. Keep prop design "
+        "and furniture in world coordinates; a new shot may change the contents or owner of an item. "
+        "Retain occupied rows wherever the camera sees them and keep deliberately vacant places clear. "
+        "A departure already completed happens before frame one. For partial visibility list exactly "
+        "what protrudes and what the foreground edge conceals, including the object's visible extent. "
+        "Place hands, receivers and the contact surface in view during the transfer. For a threshold "
+        "crossing or change of prop state, show the beginning, physical contact and completed endpoint "
+        "within the available time. Preserve identity, costume, exact dialogue and valid shot-specific "
+        "facts. If the proposed view and prose satisfy these tests return exactly KEEP. Otherwise "
+        "return a complete corrected video prompt in the original language. " + view_rule
+    )
+    if opening and select_view:
+        instructions += " The draft has no approved panel yet: always return a VIEW line and complete prompt."
+    facts = {key: cfg[key] for key in ("user_beat", "camera", "clip_action", "visible_constraints",
+                                       "crowd_lock", "fragment_only_cast") if cfg.get(key)}
+    response = await continuity_vision(ctx, instructions, json.dumps(facts, ensure_ascii=False)
+                                       + "\nProposed shot:\n" + draft, images)
+    return draft if response.strip() == "KEEP" else response.strip()
 
 
 async def continuity_vision(ctx, system: str, prompt: str, images: list[str]) -> str:
@@ -358,6 +422,16 @@ async def stage_clip_references(
             candidates = options
     select_view = bool(sheet and not overrides.get("first_frame") and (candidates or verified_bearings(sheet)))
     staging = await scene_staging(ctx, node, prompt, candidates or sheet, select_view=select_view)
+    cfg = node.get("config") or {}
+    if (not staging and sheet and not overrides.get("first_frame")
+            and (ctx.graph.get("metadata") or {}).get("director_composed_on_bootstrap")):
+        from jiuwenswarm.server.runtime.designer.pipeline.video_prompt_practice import resolve_user_origin_prompt
+        from jiuwenswarm.server.runtime.designer.pipeline.wan_call_locks import visible_staging_prompt
+
+        if not resolve_user_origin_prompt(cfg):
+            draft = visible_staging_prompt(prompt, cfg, clip=True)
+            staging = await _check_shot_staging(ctx, cfg, draft, [str(candidates or sheet)],
+                                               select_view, opening=True)
     await _add_crowd_reference(ctx, node, attached, overrides)
     if not select_view:
         return staging, attached
@@ -394,7 +468,7 @@ def _read_cut_record(video: Path) -> dict:
 _CUT_CHECKS = ("background_people", "identity", "empty_or_occupied_space", "camera", "occlusion", "prop_custody")
 
 
-def _cut_assessment(reply: str) -> dict:
+def _cut_assessment(reply: str, *, require_frames: bool = False) -> dict:
     """Incomplete evidence stays unverified, including responses from older vision models."""
     try:
         data = json.loads(reply.removeprefix("```json").removesuffix("```").strip())
@@ -409,7 +483,15 @@ def _cut_assessment(reply: str) -> dict:
             continue
         verdict, evidence = check.get("verdict"), check.get("evidence")
         if verdict in ("pass", "fail", "uncertain", "inapplicable") and isinstance(evidence, str) and evidence.strip():
+            frames = check.get("frames")
+            grounded = isinstance(frames, list) and bool(frames) and all(
+                isinstance(frame, int) and not isinstance(frame, bool) and 1 <= frame <= 12 for frame in frames
+            )
+            if require_frames and verdict == "pass" and not grounded:
+                verdict = "uncertain"
             checks[category] = {"verdict": verdict, "evidence": evidence.strip()}
+            if grounded:
+                checks[category]["frames"] = frames
     failures = [key for key, check in checks.items() if check["verdict"] == "fail"]
     uncertain = len(checks) != len(_CUT_CHECKS) or any(c["verdict"] == "uncertain" for c in checks.values())
     status = "issues_found" if failures else "unverified" if uncertain or not any(
@@ -424,7 +506,11 @@ async def review_rendered_cut(ctx, node, video: Path, prompt: str, slots) -> Non
     """Publish an observation of the actual render and carry it to the next same-scene shot."""
     parents = scene_predecessors(ctx.graph)
     nid = node["id"]
-    if nid not in parents and nid not in parents.values():
+    standalone_directed_shot = (
+        (ctx.graph.get("metadata") or {}).get("director_composed_on_bootstrap")
+        and node_pipeline(node) == "clip" and node.get("type") == "video"
+    )
+    if nid not in parents and nid not in parents.values() and not standalone_directed_shot:
         return
     from jiuwenswarm.server.runtime.designer.handlers.common import node_output_video_paths
     from jiuwenswarm.server.runtime.designer.pipeline.reference_binding import scene_slot
@@ -447,6 +533,10 @@ async def review_rendered_cut(ctx, node, video: Path, prompt: str, slots) -> Non
         sequence = ("First image is the earlier same-scene clip, second is the new render."
                     if paths else "First image is the opening render.")
         cfg = node.get("config") or {}
+        if cfg.get("fragment_only_cast"):
+            detail = await asyncio.to_thread(_detail_frame, video)
+            images.append("data:image/jpeg;base64," + base64.b64encode(detail).decode("ascii"))
+            sequence += " The last image enlarges a frame from the new shot to inspect the exposed fragment."
         from jiuwenswarm.server.runtime.designer.pipeline.video_prompt_practice import resolve_user_origin_prompt
         from jiuwenswarm.server.runtime.designer.pipeline.wan_call_locks import visible_staging_prompt
 
@@ -455,17 +545,23 @@ async def review_rendered_cut(ctx, node, video: Path, prompt: str, slots) -> Non
         )
         response = await continuity_vision(
             ctx, sequence + " Each clip is in reading order ending at its last occupied cell. "
-            "Any final still image is the location reference. Score the pixels against the storyboard. "
+            "A supplied location reference follows the clip sheets. Score the new render against the storyboard. "
             "Check occupied seats in visible rows, changes in distinctive clothing, clear areas that gained "
             "equipment, position of fixed landmarks across a reverse, exactly which body parts are exposed, "
             "and prop count and ownership before and after a transfer. Distinguish a crop from an exit. "
             "Return JSON with end_state, exits_transfers, and checks. In checks give each of "
             + ", ".join(_CUT_CHECKS) + " its own object with verdict (pass, fail, uncertain or inapplicable) "
-            "and evidence naming a frame or landmark in the story language. An invisible landmark or tiny "
-            "prop cannot establish a pass. Use inapplicable only when the shot has no such requirement.",
+            "and evidence in the story language. For each pass also give frames, a JSON array of 1-based cell numbers from the NEW clip sheet showing the evidence. An invisible landmark or tiny "
+            "prop cannot establish a pass. For the camera identify one actual wall or landmark across "
+            "the lens and compare it with the requested bearing. For occlusion name the most exposed "
+            "body part and how much of each accessory can be seen. For custody identify the owners "
+            "before, during contact and after the transfer; for a latch or threshold identify frames "
+            "on both sides of the change. Use uncertain when this evidence cannot be seen. The text of "
+            "the generation prompt is never visual evidence. Judge the user beat above the draft. "
+            "Use inapplicable only when the shot has no such requirement.",
             f"Authored shot:\n{authored}\n\nGeneration prompt:\n{prompt}", images,
         )
-        record.update(_cut_assessment(response))
+        record.update(_cut_assessment(response, require_frames=True))
         if callable(emit):
             emit("stage", f"{record['review_status']}: {record['observations']}"[:1800], "scene_continuity")
     except Exception as exc:

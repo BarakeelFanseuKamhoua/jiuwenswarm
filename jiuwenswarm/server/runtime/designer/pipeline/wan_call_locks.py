@@ -49,10 +49,10 @@ def _describe_floor(text: str) -> str:
     return _ACCESS_BAY.sub("accessible floor area", _VACANT_ACCESS_SPACE.sub("unobstructed floor space", text))
 
 
-def visible_staging_prompt(text: str, cfg: dict, *, clip: bool) -> str:
+def visible_staging_prompt(text: str, cfg: dict, *, clip: bool, include_constraints: bool = True) -> str:
     """Keep declared screen facts present even if the leaf or VLM paraphrases them away."""
     facts = str(cfg.get("visible_constraints") or "").strip()
-    additions = facts.splitlines()
+    additions = facts.splitlines() if include_constraints else []
     if clip:
         beat = cfg.get("user_beat")
         if isinstance(beat, str) and beat.strip() and beat.strip() not in text:
@@ -188,7 +188,10 @@ def apply_wan_call_locks(
     if scene_staging and user_text:
         candidate = f"{candidate.rstrip()}\n\n{scene_staging}"
     if not user_text:
-        candidate = visible_staging_prompt(candidate, cfg_map, clip=True)
+        # Generated constraints have already been reconciled with the user's beat and
+        # actual scene images. Reappending the raw draft can reintroduce a camera conflict.
+        reconciled = bool(scene_staging and ((graph or {}).get("metadata") or {}).get("director_composed_on_bootstrap"))
+        candidate = visible_staging_prompt(candidate, cfg_map, clip=True, include_constraints=not reconciled)
     prepared = prepare_video_prompt(candidate, cfg=cfg_map, graph=graph)
     if slots is not None:
         prepared = append_reference_binding(

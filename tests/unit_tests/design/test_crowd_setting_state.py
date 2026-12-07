@@ -67,3 +67,16 @@ def test_crowd_lock_key_also_counts_as_declaration() -> None:
     lock = _crowd_lock_for_setting(shot, is_first_of_set=False, prev_crowd=prev)
     assert lock["present"] is True
     assert lock["density"] == "dense"
+
+
+def test_blanket_closeup_absence_does_not_erase_established_seats():
+    prev = {"present": True, "density": "a dozen", "disposition": "in_frame"}
+    for declaration in ({"present": False, "density": "none"}, {"present": False, "disposition": "unspecified"}):
+        lock = _crowd_lock_for_setting({"crowd_spec": declaration}, is_first_of_set=False, prev_crowd=prev)
+        assert lock["present"] is True and lock["density"] == "a dozen"
+    cropped = _crowd_lock_for_setting({"crowd_spec": {"present": False, "placement": "off_camera"}},
+                                      is_first_of_set=False, prev_crowd=prev)
+    assert cropped["present"] is True and cropped["disposition"] == "off_camera"
+    emptied = _crowd_lock_for_setting({"crowd_spec": {"present": False, "disposition": "empty"}},
+                                      is_first_of_set=False, prev_crowd=prev)
+    assert emptied["present"] is False

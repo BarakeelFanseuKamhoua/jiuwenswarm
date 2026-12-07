@@ -133,11 +133,24 @@ def _cid_list(raw: Any, valid: set[str], by_name: dict[str, str] | None = None) 
 
 def numbered_clip_beats(text: str) -> list[str]:
     """Extract only an explicitly declared one-clip-per-numbered-beat script."""
-    if not re.search(r"\b(?:one|1)\s+(?:[\w-]+\s+){0,3}(?:clip|shot)\s+(?:for each|per)\s+numbered beat\b", text, re.I):
-        return []
     markers = list(re.finditer(r"\((\d{1,2})\)", text))
-    if [int(m[1]) for m in markers] != list(range(1, len(markers) + 1)):
+    if not markers or [int(m[1]) for m in markers] != list(range(1, len(markers) + 1)):
         return []
+    setup = text[:markers[0].start()]
+    per_beat = re.search(r"\b(?:one|1)\s+(?:[\w-]+\s+){0,3}(?:clip|shot)\s+(?:for each|per)\s+numbered beat\b", setup, re.I)
+    if not per_beat:
+        words = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen".split()
+        numbers = "|".join(words)
+        count = re.search(
+            rf"\bexactly\s+(\d+|{numbers})\s+(?:(?:\d+|{numbers})[- ]seconds?\s+)?(?:clips?|shots?)\b",
+            setup, re.I,
+        )
+        if not count:
+            return []
+        token = count[1].lower()
+        expected = int(token) if token.isdigit() else words.index(token) + 1
+        if len(markers) != expected:
+            return []
     ends = [m.start() for m in markers[1:]] + [len(text)]
     beats = [text[m.end():end].strip() for m, end in zip(markers, ends)]
     return beats if all(beats) else []

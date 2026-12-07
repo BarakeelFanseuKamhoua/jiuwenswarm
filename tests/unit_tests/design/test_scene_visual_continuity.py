@@ -66,6 +66,8 @@ def test_sampling_keeps_real_final_frame(tmp_path):
     sheet = Image.open(io.BytesIO(continuity.frame_sheet(path)))
     assert sheet.getpixel((224, 168))[0] > 220
     assert sheet.getpixel((1120, 1176))[1] > 220
+    with Image.open(io.BytesIO(continuity._detail_frame(path))) as detail:
+        assert detail.size == (32, 32)
     with Image.open(continuity._crowd_still(path, tmp_path, at_end=True)) as returned:
         assert returned.getpixel((30, 30))[1] > 220
 
@@ -414,3 +416,66 @@ def test_authored_numbered_handoff_reaches_the_clip_when_the_planner_invents_a_s
     graph = build_smart_video_graph(project_id="test", prompt=prompt, analysis=analysis)
     cfg = next(n["config"] for n in graph["nodes"] if n["id"] == "n_clip_2")
     assert cfg["clip_action"] == cfg["user_beat"] == "Jo hands them a box."
+
+
+@pytest.mark.parametrize("setup,count", [
+    ("Make exactly six six-second clips", 6),
+    ("Exactly seven six-second clips across three intercut settings", 7),
+    ("Exactly 3 shots", 3),
+])
+def test_numbered_script_with_matching_explicit_clip_count(setup, count):
+    from jiuwenswarm.server.runtime.designer.pipeline.director_contract import numbered_clip_beats
+
+    actions = [f"Action {i}." for i in range(1, count + 1)]
+    script = setup + " " + " ".join(f"({i}) {beat}" for i, beat in enumerate(actions, 1))
+    assert numbered_clip_beats(script) == actions
+    assert not numbered_clip_beats(script.replace("(2)", "(8)"))
+    assert not numbered_clip_beats(setup + " (1) lighting (2) sound")
+    assert not numbered_clip_beats("Lighting options: (1) bright (2) soft")
+
+
+@pytest.mark.asyncio
+async def test_checked_view_replaces_inconsistent_draft_without_reappending_it(monkeypatch):
+    from jiuwenswarm.server.runtime.designer.pipeline.wan_call_locks import apply_wan_call_locks
+
+    graph = {"metadata": {"director_composed_on_bootstrap": True}}
+    cfg = {"user_beat": "Walk inside.", "visible_constraints": "The far hatch frames the lens."}
+    model = AsyncMock(return_value="VIEW=BR\nFrom the lobby, she crosses the threshold into the room.")
+    monkeypatch.setattr(continuity, "continuity_vision", model)
+    fixed = await continuity._check_shot_staging(SimpleNamespace(graph=graph), cfg, "Walk out.",
+                                                 ["predecessor", "location"], True)
+    assert model.await_args.args[-1] == ["predecessor", "location"]
+    assert cfg["user_beat"] in model.await_args.args[-2]
+    header, body = fixed.splitlines()
+    assert header == "VIEW=BR"
+    sent = apply_wan_call_locks("Walk out.", scene_staging=body, cfg=cfg, graph=graph)
+    assert body in sent and cfg["user_beat"] in sent
+    assert "far hatch" not in sent
+    model.return_value = "KEEP"
+    assert await continuity._check_shot_staging(None, cfg, "Original.", [], False) == "Original."
+
+
+def test_visual_pass_requires_frame_evidence_when_scoring_a_new_render():
+    import json
+    checks = {key: {"verdict": "pass", "evidence": "Visible.", "frames": [2, 11]}
+              for key in continuity._CUT_CHECKS}
+    assert continuity._cut_assessment(json.dumps({"checks": checks}), require_frames=True)["review_status"] == "passed"
+    checks["occlusion"]["frames"] = [False, 17]
+    result = continuity._cut_assessment(json.dumps({"checks": checks}), require_frames=True)
+    assert result["review_status"] == "unverified"
+    assert result["checks"]["occlusion"]["verdict"] == "uncertain"
+
+
+@pytest.mark.asyncio
+async def test_directed_single_scene_shot_gets_its_own_visual_receipt(tmp_path, monkeypatch):
+    node = clip(1, "dining")
+    graph = {"nodes": [node], "metadata": {"director_composed_on_bootstrap": True}}
+    ctx = SimpleNamespace(graph=graph)
+    model = AsyncMock(return_value="The guest joins the table.")
+    monkeypatch.setattr(continuity, "continuity_vision", model)
+    monkeypatch.setattr(continuity, "frame_sheet", lambda _: b"only this location")
+    video = tmp_path / "closing.mp4"
+    await continuity.review_rendered_cut(ctx, node, video, "Four people at the table.", [])
+    receipt = continuity._read_cut_record(video)
+    assert receipt["shot"] == node["id"] and receipt["predecessor"] is None
+    assert len(model.await_args.args[-1]) == 1

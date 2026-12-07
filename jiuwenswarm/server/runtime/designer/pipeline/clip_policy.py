@@ -162,7 +162,14 @@ def _crowd_lock_for_setting(
     if not declared and isinstance(shot.get("crowd_lock"), dict):
         declared = shot["crowd_lock"]
 
-    if not declared and prev:
+    # A bare per-shot false is often a cast list for a close-up. It cannot
+    # establish that a previously occupied setting emptied between shots.
+    explicit_disposition = str(declared.get("disposition") or declared.get("placement") or "").lower()
+    ambiguous_absence = (
+        _tri_state(prev.get("present")) is True and _tri_state(declared.get("present")) is False
+        and explicit_disposition in {"", "unspecified"}
+    )
+    if prev and (not declared or ambiguous_absence):
         # Undecided shot inside a decided setting: inherit the setting state.
         inherited: dict[str, Any] = {
             "present": _tri_state(prev.get("present")),
@@ -188,6 +195,8 @@ def _crowd_lock_for_setting(
         placement = ""
     if not disposition and placement:
         disposition = _PLACEMENT_DISPOSITION[placement]
+    if disposition == "off_camera":
+        present = True
     if present is None and disposition:
         present = disposition not in {"empty", "exited", "unspecified"}
 

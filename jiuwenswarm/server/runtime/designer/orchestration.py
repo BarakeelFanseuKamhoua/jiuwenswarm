@@ -924,7 +924,12 @@ _SHOT_VISIBILITY_RULE = (
     "as applicable. For an actor visible ONLY as a faceless fragment throughout this shot, also "
     "write fragment_only_cast as a mapping from their character ID to a short filmable sentence "
     "naming the exposed sleeve, limb or prop and its occluder. Omit this entry when the face or "
-    "whole person appears at any point. Preserve established extras until their actual exit."
+    "whole person appears at any point. Preserve established extras until their actual exit. "
+    "Omit crowd_spec on subsequent shots unless occupancy actually changes. Use off_camera "
+    "only for rows outside the crop, exited for an actual departure. If an actor has already "
+    "left, begin with them gone. For each change of bearing name what is behind the camera "
+    "and what is visible across the room. Keep doors and serving openings distinct. Stage "
+    "prop transfers and completed threshold crossings within the allotted duration."
 )
 
 
