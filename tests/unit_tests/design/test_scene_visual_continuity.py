@@ -129,3 +129,57 @@ def test_scene_master_layout_reaches_image_call_once():
     assert apply_image_call_locks(sent, cfg=cfg) == sent
     assert apply_image_call_locks("One frontal elevation", cfg={"user_edit_prompt": "One frontal elevation",
                                  "is_scene_master": True}) == "One frontal elevation"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected,color", [
+    ("TL", (255, 0, 0)), ("TR", (0, 255, 0)), ("BL", (0, 0, 255)), ("BR", (255, 255, 255)),
+    ("FULL", None),
+])
+async def test_selected_bearing_replaces_only_attached_scene(tmp_path, monkeypatch, selected, color):
+    from jiuwenswarm.server.runtime.designer.handlers import common
+    from jiuwenswarm.server.runtime.designer.pipeline.reference_binding import ReferenceSlot
+
+    card = tmp_path / "room.png"
+    sheet = Image.new("RGB", (101, 75))
+    for box, fill in [((0, 0, 50, 37), "red"), ((50, 0, 101, 37), "lime"),
+                      ((0, 37, 50, 75), "blue"), ((50, 37, 101, 75), "white")]:
+        sheet.paste(fill, box)
+    sheet.save(card)
+    scene = {"id": "plate", "config": {"scene_sheet_layout": "four_bearings"}}
+    ctx = SimpleNamespace(graph={"nodes": [scene]})
+    slots = [ReferenceSlot(1, "character", "Ruth", tmp_path / "ruth.png"),
+             ReferenceSlot(2, "scene", "Classroom", card, "plate")]
+    overrides = {"reference_images": [str(s.path) for s in slots], "first_frame": None}
+    model = AsyncMock(return_value=f"VIEW={selected}\nFrom the door look toward the windows.")
+    monkeypatch.setattr(continuity, "scene_staging", model)
+    monkeypatch.setattr(common, "canvas_output_dir", lambda graph: tmp_path)
+    prompt, bound = await continuity.stage_clip_references(ctx, clip(2), "Reverse", slots, overrides)
+    assert model.await_args.kwargs == {"select_view": True}
+    assert prompt == "From the door look toward the windows."
+    assert bound[0] == slots[0]
+    assert bound[1].role == "scene" and bound[1].index == 2
+    assert overrides["reference_images"] == [str(slot.path) for slot in bound]
+    if color:
+        with Image.open(bound[1].path) as image:
+            assert all(abs(a - b) <= 2 for a,b in zip(image.getpixel((10, 10)), color))
+        assert bound[1].path != card
+    else:
+        assert bound[1].path == card
+    with Image.open(card) as original:
+        assert original.size == (101, 75)
+
+
+@pytest.mark.asyncio
+async def test_user_supplied_scene_preserves_full_image(monkeypatch, tmp_path):
+    from jiuwenswarm.server.runtime.designer.pipeline.reference_binding import ReferenceSlot
+    upload = tmp_path / "landscape.jpg"
+    ctx = SimpleNamespace(graph={"nodes": [{"id": "scene", "config": {}}]})
+    slot = ReferenceSlot(1, "scene", "Landscape", upload, "scene")
+    model = AsyncMock(return_value="Track along the road.")
+    monkeypatch.setattr(continuity, "scene_staging", model)
+    overrides = {"reference_images": [str(upload)], "first_frame": None}
+    assert await continuity.stage_clip_references(ctx, clip(2), "Track", [slot], overrides) == (
+        "Track along the road.", [slot],
+    )
+    assert model.await_args.kwargs == {"select_view": False}

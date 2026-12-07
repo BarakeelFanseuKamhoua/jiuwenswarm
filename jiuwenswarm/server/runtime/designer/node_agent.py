@@ -1114,10 +1114,7 @@ class DesignerGraphToolkit:
             video_duration_seconds,
         )
         from jiuwenswarm.common.schema.designer_graph import node_clip_index
-        from jiuwenswarm.server.runtime.designer.pipeline.reference_binding import (
-            ClipReferenceError,
-            reindex_slots,
-        )
+        from jiuwenswarm.server.runtime.designer.pipeline.reference_binding import ClipReferenceError
         from jiuwenswarm.server.runtime.designer.pipeline.clip_last_frame_handoff import (
             scrub_restated_speech,
             stamp_speech_onto_next_clips,
@@ -1225,17 +1222,16 @@ class DesignerGraphToolkit:
         )
 
         overrides = video_generation_overrides(cfg, graph, ref_files)
-        from jiuwenswarm.server.runtime.designer.pipeline.scene_continuity import scene_staging
+        from jiuwenswarm.server.runtime.designer.pipeline.scene_continuity import stage_clip_references
 
-        scene_image = next((slot.path for slot in slots if slot.role == "scene"), None)
-        staging = await scene_staging(self.ctx, node, text, scene_image)
+        staging, bound_slots = await stage_clip_references(self.ctx, node, text, slots, overrides)
         text = apply_wan_call_locks(
             text,
             scene_staging=staging,
             cfg=cfg,
             graph=graph,
             clip_index=clip_index,
-            slots=reindex_slots(slots, overrides["reference_images"] or []),
+            slots=bound_slots,
         )
         cfg["prompt"] = text
         want_audio, _model_override = resolve_video_audio_request(cfg, meta)

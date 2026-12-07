@@ -6,11 +6,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import re
+from dataclasses import replace
+from tempfile import NamedTemporaryFile
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from jiuwenswarm.server.runtime.designer.pipeline.reference_binding import ReferenceSlot
     from jiuwenswarm.common.schema.designer_graph import DesignerExecutionGraph, DesignerGraphNode
     from jiuwenswarm.server.runtime.designer.handlers.types import NodeExecutionContext
 
@@ -101,6 +105,7 @@ def frame_sheet(video: Path) -> bytes:
 
 async def scene_staging(
     ctx: NodeExecutionContext, node: DesignerGraphNode, prompt: str, scene_image: Path | None = None,
+    *, select_view: bool = False,
 ) -> str:
     parent = scene_predecessors(ctx.graph).get(node["id"])
     if not parent:
@@ -141,6 +146,15 @@ async def scene_staging(
             " The shot text is a user edit and will be sent verbatim. For this edit return just "
             "one complementary sentence on opening blocking, in the same language."
         )
+    if select_view:
+        system += (
+            " Start your response with one separate line VIEW=TL, VIEW=TR, VIEW=BL, or VIEW=BR. "
+            "Choose the quadrant of image two looking TOWARD what the new camera sees. "
+            "For a reverse, exclude landmarks behind the new camera even if the draft mentions them. "
+            "The video model will receive only the selected location view. State precisely which "
+            "body parts and objects appear, and what foreground object conceals the rest. "
+            "If the card is a single view or lacks a usable grid, start with VIEW=FULL."
+        )
     if config is None:
         from jiuwenswarm.server.runtime.designer.model_tools import (
             call_model_tool, model_text_or_raise, preferred_designer_model_ref,
@@ -165,3 +179,52 @@ async def scene_staging(
     if not staging:
         raise ValueError(f"Vision returned no staging for the transition from {parent}")
     return staging
+
+
+def _crop_scene_view(source: Path, view: str, output_dir: Path) -> Path:
+    from PIL import Image
+
+    with Image.open(source) as sheet:
+        width, height = sheet.size
+        x = width // 2 if view.endswith("R") else 0
+        y = height // 2 if view.startswith("B") else 0
+        right = width if x else width // 2
+        bottom = height if y else height // 2
+        panel = sheet.crop((x, y, right, bottom)).convert("RGB")
+        with NamedTemporaryFile(dir=output_dir, prefix=f"scene_view_{view}_", suffix=".jpg",
+                                delete=False) as output:
+            panel.save(output, "JPEG", quality=95)
+            return Path(output.name)
+
+
+async def stage_clip_references(
+    ctx: NodeExecutionContext, node: DesignerGraphNode, prompt: str, slots: list[ReferenceSlot],
+    overrides: dict,
+) -> tuple[str, list[ReferenceSlot]]:
+    """Bind the VLM-selected bearing to the original scene slot on the video call."""
+    from jiuwenswarm.server.runtime.designer.handlers.common import canvas_output_dir
+    from jiuwenswarm.server.runtime.designer.pipeline.reference_binding import reindex_slots, scene_slot
+
+    attached = reindex_slots(slots, overrides["reference_images"] or [])
+    scene = scene_slot(attached)
+    source = next((n for n in ctx.graph.get("nodes", []) if scene and n["id"] == scene.node_id), {})
+    select_view = bool(
+        scene and not overrides.get("first_frame")
+        and (source.get("config") or {}).get("scene_sheet_layout") == "four_bearings"
+    )
+    staging = await scene_staging(ctx, node, prompt, scene.path if scene else None, select_view=select_view)
+    if select_view and staging:
+        header, _, body = staging.partition("\n")
+        match = re.fullmatch(r"VIEW\s*=\s*(TL|TR|BL|BR|FULL)", header.strip(), re.IGNORECASE)
+        if match:
+            if not body.strip():
+                raise ValueError("Vision selected a scene view without describing the shot")
+            staging = body.strip()
+            view = match[1].upper()
+            if view != "FULL":
+                panel = await asyncio.to_thread(_crop_scene_view, scene.path, view, canvas_output_dir(ctx.graph))
+                attached[scene.index - 1] = replace(scene, path=panel)
+                paths = list(overrides["reference_images"])
+                paths[scene.index - 1] = str(panel)
+                overrides["reference_images"] = paths
+    return staging, attached

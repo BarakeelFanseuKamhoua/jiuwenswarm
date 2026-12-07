@@ -743,17 +743,16 @@ class ClipNodeHandler:
             graph,
             [str(p) for p in ref_files],
         )
-        from jiuwenswarm.server.runtime.designer.pipeline.scene_continuity import scene_staging
+        from jiuwenswarm.server.runtime.designer.pipeline.scene_continuity import stage_clip_references
 
-        scene_image = next((slot.path for slot in slots if slot.role == 'scene'), None)
-        staging = await scene_staging(ctx, node, prompt, scene_image)
+        staging, bound_slots = await stage_clip_references(ctx, node, prompt, slots, overrides)
         prompt = apply_wan_call_locks(
             prompt,
             scene_staging=staging,
             cfg=cfg,
             graph=graph,
             clip_index=clip_index,
-            slots=reindex_slots(slots, overrides["reference_images"] or []),
+            slots=bound_slots,
         )
         try:
             from jiuwenswarm.server.runtime.designer.pipeline.media_prompt_limits import (
