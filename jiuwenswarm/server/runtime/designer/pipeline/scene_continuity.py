@@ -6,9 +6,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
+import logging
 import re
 from dataclasses import replace
 from tempfile import NamedTemporaryFile
+
+logger = logging.getLogger(__name__)
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -110,14 +114,14 @@ async def scene_staging(
     parent = scene_predecessors(ctx.graph).get(node["id"])
     if not parent:
         return ""
-    from openai import AsyncOpenAI
-    from jiuwenswarm.server.jiuwenmate.media.vision_runtime import resolve_vision_config
     from jiuwenswarm.server.runtime.designer.handlers.common import node_output_video_paths
 
     paths = node_output_video_paths(ctx, parent)
     if not paths:
         raise ValueError(f"Render {parent} before continuing its scene in {node['id']}")
-    config = resolve_vision_config()
+    prior_state = _read_cut_record(Path(paths[0]))
+    if prior_state.get("observations"):
+        prompt += "\n\nObserved ending and continuity review of the preceding same-scene shot:\n" + prior_state["observations"]
     jpeg = await asyncio.to_thread(frame_sheet, paths[0])
     uri = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
     images = [uri]
@@ -137,7 +141,9 @@ async def scene_staging(
         "quantity and who holds each item, until the requested action actually changes it. "
         "Preserve age, clothes, style, audio and exact dialogue of the authored next shot. Do not add "
         "speakers or repeat earlier actions. Include the intended action and ending as well as the "
-        "opening. Return only concise, filmable prose. Use uncertain details only if the brief supplies them."
+        "opening. Show any transfer on camera before ownership changes. Give each entering person "
+        "their own identity, including unnamed people; keep exited people out until their planned return. "
+        "Carry one instance of each movable prop. Return only concise, filmable prose. Use uncertain details only if the brief supplies them."
     )
     from jiuwenswarm.server.runtime.designer.pipeline.video_prompt_practice import resolve_user_origin_prompt
 
@@ -155,6 +161,21 @@ async def scene_staging(
             "body parts and objects appear, and what foreground object conceals the rest. "
             "If the card is a single view or lacks a usable grid, start with VIEW=FULL."
         )
+        if prior_state.get("view") in ("TL", "TR", "BL", "BR"):
+            last = prior_state["view"]
+            opposite = {"TL": "BL", "BL": "TL", "TR": "BR", "BR": "TR"}[last]
+            system += (
+                f" The previous shot used {last}. For a requested reverse, choose {opposite}. "
+                "For a continuous same-angle cut, keep its original bearing."
+            )
+    return await continuity_vision(ctx, system, prompt, images)
+
+
+async def continuity_vision(ctx, system: str, prompt: str, images: list[str]) -> str:
+    from openai import AsyncOpenAI
+    from jiuwenswarm.server.jiuwenmate.media.vision_runtime import resolve_vision_config
+
+    config = resolve_vision_config()
     if config is None:
         from jiuwenswarm.server.runtime.designer.model_tools import (
             call_model_tool, model_text_or_raise, preferred_designer_model_ref,
@@ -177,7 +198,7 @@ async def scene_staging(
         )
     staging = (completion.choices[0].message.content or "").strip()
     if not staging:
-        raise ValueError(f"Vision returned no staging for the transition from {parent}")
+        raise ValueError("Vision returned no continuity description")
     return staging
 
 
@@ -207,24 +228,82 @@ async def stage_clip_references(
 
     attached = reindex_slots(slots, overrides["reference_images"] or [])
     scene = scene_slot(attached)
-    source = next((n for n in ctx.graph.get("nodes", []) if scene and n["id"] == scene.node_id), {})
-    select_view = bool(
-        scene and not overrides.get("first_frame")
-        and (source.get("config") or {}).get("scene_sheet_layout") == "four_bearings"
-    )
+    from jiuwenswarm.server.runtime.designer.pipeline.location_views import verified_bearings
+
+    select_view = bool(scene and not overrides.get("first_frame") and verified_bearings(scene.path))
     staging = await scene_staging(ctx, node, prompt, scene.path if scene else None, select_view=select_view)
-    if select_view and staging:
+    if not select_view:
+        return staging, attached
+    view = "TL"
+    if staging:
         header, _, body = staging.partition("\n")
         match = re.fullmatch(r"VIEW\s*=\s*(TL|TR|BL|BR|FULL)", header.strip(), re.IGNORECASE)
-        if match:
-            if not body.strip():
-                raise ValueError("Vision selected a scene view without describing the shot")
-            staging = body.strip()
-            view = match[1].upper()
-            if view != "FULL":
-                panel = await asyncio.to_thread(_crop_scene_view, scene.path, view, canvas_output_dir(ctx.graph))
-                attached[scene.index - 1] = replace(scene, path=panel)
-                paths = list(overrides["reference_images"])
-                paths[scene.index - 1] = str(panel)
-                overrides["reference_images"] = paths
+        if not match:
+            return staging, attached
+        if not body.strip():
+            raise ValueError("Vision selected a scene view without describing the shot")
+        staging, view = body.strip(), match[1].upper()
+    if view != "FULL":
+        panel = await asyncio.to_thread(_crop_scene_view, scene.path, view, canvas_output_dir(ctx.graph))
+        attached[scene.index - 1] = replace(scene, path=panel)
+        paths = list(overrides["reference_images"])
+        paths[scene.index - 1] = str(panel)
+        overrides["reference_images"] = paths
     return staging, attached
+
+
+def _read_cut_record(video: Path) -> dict:
+    try:
+        record = json.loads(video.with_suffix(".continuity.json").read_text("utf-8"))
+        return record if isinstance(record, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+async def review_rendered_cut(ctx, node, video: Path, prompt: str, slots) -> None:
+    """Publish an observation of the actual render and carry it to the next same-scene shot."""
+    parents = scene_predecessors(ctx.graph)
+    nid = node["id"]
+    if nid not in parents and nid not in parents.values():
+        return
+    from jiuwenswarm.server.runtime.designer.handlers.common import node_output_video_paths
+    from jiuwenswarm.server.runtime.designer.pipeline.reference_binding import scene_slot
+
+    scene = scene_slot(slots)
+    view_match = re.match(r"scene_view_(TL|TR|BL|BR)_", scene.path.name) if scene else None
+    record = {"shot": nid, "predecessor": parents.get(nid), "view": view_match[1] if view_match else None}
+    emit = getattr(ctx, "emit_activity", None)
+    try:
+        paths = node_output_video_paths(ctx, parents[nid]) if nid in parents else []
+        media = [Path(paths[0]), video] if paths else [video]
+        images = []
+        for source in media:
+            jpeg = await asyncio.to_thread(frame_sheet, source)
+            images.append("data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii"))
+        if scene:
+            images.append(str(scene.path))
+        sequence = ("First image is the earlier same-scene clip, second is the new render."
+                    if paths else "First image is the opening render.")
+        observations = await continuity_vision(
+            ctx, sequence + " Each clip is in reading order ending at its last occupied cell. "
+            "Any final still image is the location reference. Review the actual pixels against the authored shot. "
+            "In the shot's language write 3 short lines: END STATE with each visible actor, their world location, "
+            "wardrobe, occluder and held objects; EXITS / TRANSFERS that are actually visible; "
+            "CUT CHECK listing identifiable camera, geometry, cast, duplication or handoff failures, "
+            "or 'no visible failure'. Mark uncertain or unseen details explicitly.",
+            prompt, images,
+        )
+        record["observations"] = observations
+        if callable(emit):
+            emit("stage", observations[:1800], "scene_continuity")
+    except Exception as exc:
+        record["review_status"] = "unavailable"
+        logger.warning("Visual review unavailable for %s: %s", nid, type(exc).__name__)
+        if callable(emit):
+            emit("stage", "Rendered clip retained. Visual continuity review unavailable.", "scene_continuity")
+    try:
+        with NamedTemporaryFile(dir=video.parent, mode="w", encoding="utf-8", delete=False) as output:
+            json.dump(record, output, ensure_ascii=False)
+        Path(output.name).replace(video.with_suffix(".continuity.json"))
+    except OSError:
+        logger.warning("Could not persist visual review for %s", nid, exc_info=True)

@@ -205,7 +205,11 @@ async def _require_image(
             save_dir=save_dir,
         )
     if generated and generated.get("image_path"):
+        from jiuwenswarm.server.runtime.designer.pipeline.location_views import finish_location_card
+
         path = Path(generated["image_path"])
+        if ctx is not None and stem.startswith("designer_scene_"):
+            path = await finish_location_card(ctx, path, prompt)
         return NodeResult(
             output_ref=file_output_ref(path, kind=NODE_TYPE_IMAGE, mime_type="image/png"),
             message="image generated",

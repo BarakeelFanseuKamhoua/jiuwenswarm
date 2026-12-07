@@ -54,24 +54,11 @@ def apply_image_call_locks(
 
     user_text = resolve_user_origin_prompt(cfg_map, "")
     text = user_text or str(prompt or "").strip()
-    cfg_map.pop("scene_sheet_layout", None)
     if cfg_map.get("is_scene_master") and not cfg_map.get("composed_scene") and not user_text:
-        cfg_map["scene_sheet_layout"] = "four_bearings"
-        layout = (
-            "Location reference sheet: FOUR DISTINCT camera bearings in a 2-by-2 grid. "
-            "Top left looks straight ahead at the main landmark. Top right rotates clockwise "
-            "90 degrees to the right-hand wall or landscape. Bottom left rotates 180 degrees "
-            "to reveal what was BEHIND the original camera. Bottom right faces the left-hand "
-            "wall, 270 degrees from the first view. The four shots share a single camera position. "
-            "Each wide lens covers slightly more than a quarter turn: show adjoining landmarks at "
-            "the edges, and a DIFFERENT central landmark in every panel. Keep fixtures and light "
-            "in the same physical places. Draw edge-to-edge photographs or illustrations of the specified "
-            "medium with no printed labels or inset panels. Each unique door, window and cabinet "
-            "occupies exactly one bearing, except where adjacent edges overlap. Use the following "
-            "scene description for contents and style."
-        )
-        if layout not in text:
-            text = f"{layout}\n\n{text}"
+        from jiuwenswarm.server.runtime.designer.pipeline.location_views import PANORAMA_PROMPT
+
+        if not text.startswith(PANORAMA_PROMPT):
+            text = f"{PANORAMA_PROMPT}\n\n{text}"
     if text:
         # Stamp last_* with what we send; keep durable user surfaces intact.
         _stamp_sent_prompt(

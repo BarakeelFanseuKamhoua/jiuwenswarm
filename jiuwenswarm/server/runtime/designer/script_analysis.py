@@ -1655,6 +1655,10 @@ async def analyze_creative_brief(
             + story_enrichment_rule
             + "Do not alter explicit people, places, brand facts, claims, or requested events. "
             "Extract every on-screen human into characters[], including unnamed people and groups. "
+            "A newcomer, returning classmate, guest, or other person introduced by relationship or action "
+            "gets a distinct identity from people already on screen unless the brief identifies them as the same. "
+            "Include them in their entrance shot and preserve ongoing actors' identities. Track actual exits, "
+            "partially visible people and one owner for each movable object through intercut settings. "
             "Group members who carry their own part of the story — a named person, a "
             "distinct role, or an individual the camera singles out (two chess elders, "
             "a lead dancer and her partner) — are SEPARATE characters, one id each, so "

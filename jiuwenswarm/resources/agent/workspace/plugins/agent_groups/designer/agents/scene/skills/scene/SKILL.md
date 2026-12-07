@@ -5,7 +5,7 @@ description: Produce one empty scene plate for later video reference. Use when d
 
 Produce one empty scene plate.
 
-- For an environment used from several camera angles, generate a single 2-by-2 location sheet. In reading order show front, right, back and left views from one central camera position. Use overlapping wide views with the same landmarks at adjoining edges. Preserve distances, doors, props and light direction across panels. Keep the panels free of captions.
+- A reusable empty location uses one continuous spherical panorama. Describe four sides around one camera and the landmarks that connect them. The scene node projects the overlapping camera views.
 - Record geography, weather, lighting, and props.
 - Keep the plate continuous with the brief.
 - Leave the cast out of the frame so clip nodes can attach this plate last.

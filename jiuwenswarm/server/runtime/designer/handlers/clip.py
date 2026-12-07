@@ -869,4 +869,7 @@ class ClipNodeHandler:
             "mime_type": "video/mp4",
             "label": path.name,
         }
+        from jiuwenswarm.server.runtime.designer.pipeline.scene_continuity import review_rendered_cut
+
+        await review_rendered_cut(ctx, node, path, prompt, bound_slots)
         return NodeResult(output_ref=output_ref, message=message)

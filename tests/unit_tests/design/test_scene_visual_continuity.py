@@ -145,7 +145,10 @@ async def test_selected_bearing_replaces_only_attached_scene(tmp_path, monkeypat
     for box, fill in [((0, 0, 50, 37), "red"), ((50, 0, 101, 37), "lime"),
                       ((0, 37, 50, 75), "blue"), ((50, 37, 101, 75), "white")]:
         sheet.paste(fill, box)
-    sheet.save(card)
+    from PIL.PngImagePlugin import PngInfo
+    metadata = PngInfo()
+    metadata.add_text("workswarm_scene_layout", "four_bearings")
+    sheet.save(card, pnginfo=metadata)
     scene = {"id": "plate", "config": {"scene_sheet_layout": "four_bearings"}}
     ctx = SimpleNamespace(graph={"nodes": [scene]})
     slots = [ReferenceSlot(1, "character", "Ruth", tmp_path / "ruth.png"),
@@ -183,3 +186,56 @@ async def test_user_supplied_scene_preserves_full_image(monkeypatch, tmp_path):
         "Track along the road.", [slot],
     )
     assert model.await_args.kwargs == {"select_view": False}
+
+def test_panorama_projects_four_distinct_bearings_and_wraps_meridian(tmp_path):
+    import numpy as np
+    from jiuwenswarm.server.runtime.designer.pipeline import location_views as views
+
+    source = tmp_path / "location.png"
+    img = Image.new("RGB", (800, 400))
+    # The back wall spans the two sides of a seamless source panorama.
+    for x, color in [(0, "blue"), (100, "lime"), (300, "red"), (500, "white"), (700, "blue")]:
+        img.paste(color, (x, 0, min(x + 200, 800), 400))
+    img.save(source)
+    result = views._save_verified_card(source, "PANORAMA")
+    assert result != source and views.verified_bearings(result)
+    assert not views.verified_bearings(source)
+    with Image.open(result) as sheet:
+        w, h = sheet.size
+        centers = [sheet.getpixel((w * x // 4, h * y // 4)) for y in (1, 3) for x in (1, 3)]
+        assert centers == [(255, 0, 0), (255, 255, 255), (0, 0, 255), (0, 255, 0)]
+        assert np.array(sheet).dtype == np.uint8
+
+
+def test_repeated_grid_and_broken_panorama_seam_retain_single_source(tmp_path):
+    from jiuwenswarm.server.runtime.designer.pipeline import location_views as views
+    card = tmp_path / "room.png"
+    frame = Image.new("RGB", (160, 80), "white")
+    frame.save(card)
+    assert views._save_verified_card(card, "GRID") == card
+    frame.paste("black", (0, 0, 10, 80))
+    frame.save(card)
+    assert views._save_verified_card(card, "PANORAMA") == card
+
+
+@pytest.mark.asyncio
+async def test_review_follows_scene_predecessor_and_persists_observed_state(tmp_path, monkeypatch):
+    from jiuwenswarm.server.runtime.designer.handlers import common
+    nodes = [clip(1, "hall"), clip(2, "garden"), clip(3, "hall")]
+    ctx = SimpleNamespace(graph={"nodes": nodes}, emit_activity=None)
+    video = tmp_path / "shot3.mp4"
+    def outputs(ctx, parent):
+        assert parent == "shot1"
+        return [tmp_path / "shot1.mp4"]
+    monkeypatch.setattr(common, "node_output_video_paths", outputs)
+    monkeypatch.setattr(continuity, "frame_sheet", lambda p: p.name.encode())
+    model = AsyncMock(return_value="Eli holds one bag at the gate.")
+    monkeypatch.setattr(continuity, "continuity_vision", model)
+    await continuity.review_rendered_cut(ctx, nodes[2], video, "Reverse", [])
+    record = continuity._read_cut_record(video)
+    assert record["predecessor"] == "shot1"
+    assert record["observations"] == "Eli holds one bag at the gate."
+    assert len(model.await_args.args[-1]) == 2
+    model.reset_mock()
+    await continuity.review_rendered_cut(ctx, nodes[1], tmp_path / "garden.mp4", "Wide", [])
+    model.assert_not_awaited()

@@ -1066,6 +1066,10 @@ class DesignerGraphToolkit:
                 if isinstance(generated, dict):
                     detail = str(generated.get("error") or "").strip()
                 raise RuntimeError(detail or "call_image_model produced no file")
+            if role == "scene":
+                from jiuwenswarm.server.runtime.designer.pipeline.location_views import finish_location_card
+
+                path = str(await finish_location_card(self.ctx, Path(path), text))
             out = f"Saved to: {path}"
         except Exception as exc:  # noqa: BLE001
             self.fail_media(exc)
@@ -1296,6 +1300,9 @@ class DesignerGraphToolkit:
             self.fail_media(error)
             raise error
         path = Path(video_path)
+        from jiuwenswarm.server.runtime.designer.pipeline.scene_continuity import review_rendered_cut
+
+        await review_rendered_cut(self.ctx, node, path, text, bound_slots)
         cfg["last_wan_prompt"] = str(text)
         cfg["last_approved_prompt"] = str(text)
         cfg["clip_prompt_preview"] = str(text)
