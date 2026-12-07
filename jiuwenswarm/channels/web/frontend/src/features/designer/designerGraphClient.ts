@@ -63,10 +63,14 @@ export const designerWorkspaceClient = {
       { timeoutMs: 60_000 },
     ),
   get: (projectId: string, sessionId?: string) =>
-    webRequest<DesignerWorkspace>('designer.workspace.get', {
-      project_id: projectId,
-      ...(sessionId ? { session_id: sessionId } : {}),
-    }),
+    webRequest<DesignerWorkspace>(
+      'designer.workspace.get',
+      {
+        project_id: projectId,
+        ...(sessionId ? { session_id: sessionId } : {}),
+      },
+      { timeoutMs: 60_000 },
+    ),
   createSession: (params: { projectId: string; title?: string }) =>
     webRequest<DesignerWorkspace>('designer.workspace.session.create', {
       project_id: params.projectId,
