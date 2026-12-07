@@ -12,6 +12,35 @@ from jiuwenswarm.server.runtime.design.graph_compiler import _topo_order, _waves
 from jiuwenswarm.server.runtime.designer.pipeline import scene_continuity as continuity
 
 
+@pytest.mark.parametrize("failures,expected_attempts", [(1, 2), (2, 2), (0, 1)])
+def test_frame_reader_retries_only_before_delivering_metadata(monkeypatch, tmp_path, failures, expected_attempts):
+    import imageio_ffmpeg
+
+    attempts = []
+    closed = []
+
+    def read_frames(*args, **kwargs):
+        attempts.append(args[0])
+        try:
+            if len(attempts) <= failures:
+                raise OSError("Could not load meta information\n=== stderr ===")
+            yield {"fps": 24}
+            if not failures:
+                raise OSError("failed while reading pixels")
+            yield b"frame"
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(imageio_ffmpeg, "read_frames", read_frames)
+    reader = continuity._clip_frames(tmp_path / "clip.mp4")
+    if failures == 1:
+        assert list(reader) == [{"fps": 24}, b"frame"]
+    else:
+        with pytest.raises(OSError, match="meta information" if failures else "reading pixels"):
+            list(reader)
+    assert len(attempts) == len(closed) == expected_attempts
+
+
 def clip(index, scene=None):
     cfg = {"pipeline": "clip", "clip_index": index}
     if scene:

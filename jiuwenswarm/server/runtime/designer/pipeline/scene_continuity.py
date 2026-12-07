@@ -73,14 +73,36 @@ def scheduled_graph(graph: DesignerExecutionGraph) -> DesignerExecutionGraph:
     return {**graph, "edges": edges}
 
 
+def _clip_frames(video: Path, output_params=()):
+    """Retry a local FFmpeg metadata read once before yielding any frames."""
+    import imageio_ffmpeg
+
+    for attempt in range(2):
+        reader = imageio_ffmpeg.read_frames(
+            str(video), input_params=["-threads", "2", "-filter_threads", "1"],
+            output_params=[*output_params, "-threads", "1"],
+        )
+        try:
+            try:
+                metadata = next(reader)
+            except OSError as exc:
+                if attempt or not str(exc).startswith("Could not load meta information"):
+                    raise
+                continue
+            yield metadata
+            yield from reader
+            return
+        finally:
+            reader.close()
+
+
 def frame_sheet(video: Path) -> bytes:
     """Decode in presentation order and keep samples across the clip plus its final frame."""
-    import imageio_ffmpeg
     from PIL import Image
 
     width, height = 448, 336
     size = (width, height)
-    reader = imageio_ffmpeg.read_frames(str(video), output_params=[
+    reader = _clip_frames(video, [
         "-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2",
     ])
     samples = []
@@ -109,9 +131,7 @@ def frame_sheet(video: Path) -> bytes:
 
 def _detail_frame(video: Path) -> bytes:
     """Keep the exposed edge and small props readable outside the reduced frame sheet."""
-    import imageio_ffmpeg
-
-    reader = imageio_ffmpeg.read_frames(str(video))
+    reader = _clip_frames(video)
     try:
         meta = next(reader)
         index = max(0, round(meta["fps"] * meta["duration"] * 0.7))
@@ -325,10 +345,9 @@ def _crowd_reference_source(ctx, node):
 
 
 def _crowd_still(video: Path, directory: Path, *, at_end: bool = False) -> Path:
-    import imageio_ffmpeg
     from PIL import Image
 
-    reader = imageio_ffmpeg.read_frames(str(video), output_params=["-vf", "scale=768:-2"])
+    reader = _clip_frames(video, ["-vf", "scale=768:-2"])
     try:
         meta = next(reader)
         raw = next(reader, None)
