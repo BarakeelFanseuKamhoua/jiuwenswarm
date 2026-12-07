@@ -27,7 +27,10 @@ def scene_predecessors(graph: DesignerExecutionGraph) -> dict[str, str]:
             wired.setdefault(edge["target"], set()).add(edge["source"])
     previous = {}
     parents = {}
-    clips = sorted((n for n in nodes if node_pipeline(n) == "clip"), key=node_clip_index)
+    clips = sorted(
+        (n for n in nodes if n.get("type") == "video" and node_pipeline(n) == "clip"),
+        key=node_clip_index,
+    )
     for clip in clips:
         cfg = clip.get("config") or {}
         nid = clip["id"]

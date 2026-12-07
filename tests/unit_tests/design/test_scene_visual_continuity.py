@@ -108,3 +108,8 @@ def test_user_edit_and_dialogue_survive_visual_staging():
     assert "Move the camera behind Ruth." in prompt
     assert "Thank you." in prompt
     assert "Ruth holds the folded note by the window." in prompt
+
+
+def test_clip_role_on_still_image_does_not_schedule_video_handoff():
+    still = {**clip(1, "hall"), "type": "image"}
+    assert continuity.scene_predecessors({"nodes": [still, clip(2, "hall")]}) == {}
