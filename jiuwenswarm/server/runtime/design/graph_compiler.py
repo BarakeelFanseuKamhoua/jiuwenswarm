@@ -47,6 +47,8 @@ from jiuwenswarm.common.schema.designer_graph import (
 )
 from jiuwenswarm.server.runtime.designer.handlers.common import path_from_uri
 
+from jiuwenswarm.server.runtime.designer.pipeline.scene_continuity import scheduled_graph
+
 _FROZEN_TEXT_MAX_CHARS = 20000
 
 _ASSET_REF_SCHEMA: dict[str, Any] = {
@@ -246,6 +248,7 @@ def unready_upstream_nodes(
     """
     if node_ids is None:
         return []
+    graph = scheduled_graph(graph)
     nodes_by_id = {
         str(node.get("id") or ""): node for node in (graph.get("nodes") or [])
     }
@@ -352,6 +355,7 @@ class GraphScriptCompiler:
         nodes_by_id = {
             str(n.get("id") or ""): n for n in (graph.get("nodes") or [])
         }
+        graph = scheduled_graph(graph)
         order = [nid for nid in _topo_order(graph) if nid in nodes_by_id]
         scope = set(order)
         if node_ids is not None:
@@ -709,7 +713,7 @@ class GraphScriptCompiler:
         upstream_ids = [
             str(edge.get("source") or "")
             for edge in (graph.get("edges") or [])
-            if str(edge.get("target") or "") == nid
+            if str(edge.get("target") or "") == nid and not edge.get("continuity_order")
         ]
         if not upstream_ids:
             return base

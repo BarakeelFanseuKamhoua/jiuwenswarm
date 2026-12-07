@@ -108,6 +108,7 @@ def _stamp_sent_prompt(
 def apply_wan_call_locks(
     prompt: str,
     *,
+    scene_staging: str = "",
     cfg: dict[str, Any] | None = None,
     graph: dict[str, Any] | None = None,
     clip_index: int = 0,
@@ -130,6 +131,8 @@ def apply_wan_call_locks(
         raise ValueError("Video prompt must be a non-empty string")
     # Remove only a previously stamped binding, then render the actual attach order.
     candidate = strip_reference_binding(candidate, cfg_map)
+    if scene_staging:
+        candidate = f"{candidate.rstrip()}\n\n{scene_staging}"
     prepared = prepare_video_prompt(candidate, cfg=cfg_map, graph=graph)
     if slots is not None:
         prepared = append_reference_binding(

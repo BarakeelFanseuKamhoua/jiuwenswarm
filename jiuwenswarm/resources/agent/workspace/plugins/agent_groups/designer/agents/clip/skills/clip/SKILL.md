@@ -8,6 +8,7 @@ Generate one shot video from the on-screen character plates and the empty scene 
 - Bind character1, character2, and the rest in attach order.
 - Take face and clothing only from the character plates.
 - Attach the scene plate last. It stays empty of cast.
+- For a four-view location sheet, select the view facing the shot direction (front, right, back, left in reading order). Use overlapping landmarks to locate people when the camera reverses. Render one full-frame shot.
 - Keep the shot short.
 - When the shot continues a setting, start from the previous shot's end state.
 - If the policy is silent, do not imply dialogue. Otherwise leave room for a later speech mix.

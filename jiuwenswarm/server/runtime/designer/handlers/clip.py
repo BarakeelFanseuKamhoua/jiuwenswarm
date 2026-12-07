@@ -743,8 +743,12 @@ class ClipNodeHandler:
             graph,
             [str(p) for p in ref_files],
         )
+        from jiuwenswarm.server.runtime.designer.pipeline.scene_continuity import scene_staging
+
+        staging = await scene_staging(ctx, node, prompt)
         prompt = apply_wan_call_locks(
             prompt,
+            scene_staging=staging,
             cfg=cfg,
             graph=graph,
             clip_index=clip_index,

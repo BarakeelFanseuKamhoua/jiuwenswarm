@@ -67,6 +67,8 @@ from jiuwenswarm.server.runtime.design.team_worker import (
     build_worker_backend as _build_team_worker,
 )
 
+from jiuwenswarm.server.runtime.designer.pipeline.scene_continuity import scheduled_graph
+
 logger = logging.getLogger(__name__)
 
 RunUpdateCallback = Callable[[dict[str, Any]], None]
@@ -560,6 +562,7 @@ class RunCoordinator:
             return [nid for nid in nodes if nid]
         targets = {nid for nid in node_ids if nid}
         if cascade:
+            graph = scheduled_graph(graph)
             for target in list(targets):
                 targets.update(_descendants(graph, target))
         return [nid for nid in nodes if nid in targets]

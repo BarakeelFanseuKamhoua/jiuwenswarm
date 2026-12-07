@@ -103,6 +103,8 @@ def hollywood_leaf_instructions(role: str) -> str:
             shared
             + "ROLE=scene specs. Write ONE positive Qwen-ready environment prompt "
             "from the locks (place, lighting/time-of-day, style, props). "
+            "For multi-angle coverage request one 2-by-2 environment sheet: front, right, back, left "
+            "in reading order, rotating about one point with overlapping landmarks and fixed props. "
             "Show the place itself — structures, landmarks, light, and props — empty of people. "
             "No LOCK banners, no forbid lists, no examples. "
             "Then call_image_model with that prompt only. Finish with designer_node_complete "
@@ -126,6 +128,7 @@ def hollywood_leaf_instructions(role: str) -> str:
             "Image numbers for the cast and the scene are appended by the system. "
             "Name only people who are on_screen or partially visible this shot. "
             "Omit exited cast entirely until the storyboard returns them. "
+            "For a multi-view scene plate select the facing panel and render one full-frame shot. "
             "The camera <one move>. <Speaker> says: \"<this shot's line>\".\n"
             "PRIORITY: (1) this storyboard shot + camera visibility from occupancy, "
             "(2) wardrobe + placement folded into those sentences, (3) same-setting continue "
