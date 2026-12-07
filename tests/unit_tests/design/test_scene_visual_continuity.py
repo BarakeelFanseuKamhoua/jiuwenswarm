@@ -66,6 +66,8 @@ def test_sampling_keeps_real_final_frame(tmp_path):
     sheet = Image.open(io.BytesIO(continuity.frame_sheet(path)))
     assert sheet.getpixel((224, 168))[0] > 220
     assert sheet.getpixel((1120, 1176))[1] > 220
+    with Image.open(continuity._crowd_still(path, tmp_path, at_end=True)) as returned:
+        assert returned.getpixel((30, 30))[1] > 220
 
 
 @pytest.mark.asyncio
@@ -134,7 +136,7 @@ def test_scene_master_layout_reaches_image_call_once():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("selected,color", [
     ("TL", (255, 0, 0)), ("TR", (0, 255, 0)), ("BL", (0, 0, 255)), ("BR", (255, 255, 255)),
-    ("FULL", None),
+    ("FULL", (255, 0, 0)),
 ])
 async def test_selected_bearing_replaces_only_attached_scene(tmp_path, monkeypatch, selected, color):
     from jiuwenswarm.server.runtime.designer.handlers import common
@@ -207,15 +209,22 @@ def test_panorama_projects_four_distinct_bearings_and_wraps_meridian(tmp_path):
         assert np.array(sheet).dtype == np.uint8
 
 
-def test_repeated_grid_and_broken_panorama_seam_retain_single_source(tmp_path):
+def test_repeated_grid_and_broken_panorama_seam_provide_a_single_flat_view(tmp_path):
     from jiuwenswarm.server.runtime.designer.pipeline import location_views as views
     card = tmp_path / "room.png"
     frame = Image.new("RGB", (160, 80), "white")
     frame.save(card)
-    assert views._save_verified_card(card, "GRID") == card
+    fallback = views._save_verified_card(card, "GRID")
+    assert not views.verified_bearings(fallback)
+    with Image.open(fallback) as cropped:
+        assert cropped.size == (80, 40)
     frame.paste("black", (0, 0, 10, 80))
     frame.save(card)
-    assert views._save_verified_card(card, "PANORAMA") == card
+    fallback = views._save_verified_card(card, "PANORAMA")
+    assert not views.verified_bearings(fallback)
+    with Image.open(fallback) as cropped:
+        assert cropped.size == (128, 72)
+        assert cropped.getpixel((64, 36)) == (255, 255, 255)
 
 
 @pytest.mark.asyncio
@@ -239,3 +248,106 @@ async def test_review_follows_scene_predecessor_and_persists_observed_state(tmp_
     model.reset_mock()
     await continuity.review_rendered_cut(ctx, nodes[1], tmp_path / "garden.mp4", "Wide", [])
     model.assert_not_awaited()
+
+
+def test_rumor_scene_occupancy_survives_a_visual_rewrite():
+    from jiuwenswarm.server.runtime.designer.pipeline.wan_call_locks import apply_wan_call_locks
+
+    cfg = {"crowd_lock": {"present": True, "density": "a dozen"},
+           "visible_constraints": "Only one mustard sweater. The aisle seat stays empty."}
+    actual = apply_wan_call_locks("The class waits.", scene_staging="Eli slides the note.", cfg=cfg)
+    assert "a dozen" in actual and "Only one mustard sweater" in actual
+    assert apply_wan_call_locks(actual, cfg=cfg) == actual
+
+
+def test_crowd_anchor_stays_in_scene_and_respects_exit_return_and_crop():
+    nodes = [clip(i, scene) for i, scene in enumerate(("hall", "yard", "hall", "hall", "hall", "hall"), 1)]
+    ctx = SimpleNamespace(graph={"nodes": nodes})
+    for node in nodes:
+        node["config"]["crowd_lock"] = {"present": True}
+    assert continuity._crowd_reference_source(ctx, nodes[-1]) == "shot1"
+    nodes[2]["config"]["crowd_lock"] = {"disposition": "exited"}
+    nodes[3]["config"]["crowd_lock"] = {"disposition": "returned"}
+    assert continuity._crowd_reference_source(ctx, nodes[3]) is None
+    assert continuity._crowd_reference_source(ctx, nodes[-1]) == "shot4"
+    nodes[-1]["config"]["crowd_lock"] = {"disposition": "off_camera"}
+    assert continuity._crowd_reference_source(ctx, nodes[-1]) is None
+
+
+@pytest.mark.asyncio
+async def test_crowd_image_binds_at_end_and_never_displaces_a_reference(tmp_path, monkeypatch):
+    from jiuwenswarm.server.runtime.designer.handlers import common
+    from jiuwenswarm.server.runtime.designer.pipeline import model_capacity
+    from jiuwenswarm.server.runtime.designer.pipeline.reference_binding import ReferenceSlot
+    nodes = [clip(1, "room"), clip(2, "room")]
+    ctx = SimpleNamespace(graph={"nodes": nodes})
+    for node in nodes:
+        node["config"]["crowd_lock"] = {"present": True}
+    slot = ReferenceSlot(1, "character", "Ruth", tmp_path / "ruth.jpg")
+    ref = tmp_path / "crowd.jpg"
+    monkeypatch.setattr(continuity, "_crowd_still", lambda path, directory, *, at_end: ref)
+    monkeypatch.setattr(common, "canvas_output_dir", lambda graph: tmp_path)
+    monkeypatch.setattr(common, "node_output_video_paths", lambda ctx, node_id: [tmp_path / (node_id + ".mp4")])
+    capacity = SimpleNamespace(supports_reference_images=True, max_reference_images=2)
+    monkeypatch.setattr(model_capacity, "active_video_capacity", lambda: capacity)
+    overrides, slots = {"reference_images": [str(slot.path)]}, [slot]
+    await continuity._add_crowd_reference(ctx, nodes[1], slots, overrides)
+    assert overrides["reference_images"] == [str(slot.path), str(ref)]
+    assert slots[0] == slot and slots[1].node_id == "shot1"
+    await continuity._add_crowd_reference(ctx, nodes[1], slots, overrides)
+    assert len(slots) == 2
+
+
+def test_reserved_floor_is_preserved_at_image_and_video_calls_but_real_wheelchair_and_speech_survive():
+    from jiuwenswarm.server.runtime.designer.pipeline.wan_call_locks import apply_image_call_locks, apply_wan_call_locks
+
+    draft = 'One empty wheelchair space by the chair. An empty wheelchair stands in the corridor.'
+    for fn, cfg in [(apply_image_call_locks, {"is_scene_master": True}), (apply_wan_call_locks, {})]:
+        sent = fn(draft, cfg=cfg)
+        assert "unobstructed floor space" in sent and "empty wheelchair stands" in sent
+        assert fn(draft, cfg={**cfg, "user_edit_prompt": draft}) == draft
+    quote = "I requested an empty wheelchair space."
+    actual = apply_wan_call_locks(draft + " " + quote, cfg={"speech_line": quote})
+    assert quote in actual and actual.count("unobstructed floor space") == 1
+    old = "Floor kept empty for a wheelchair. Clock and wheelchair space stay fixed; wheelchair space empty."
+    sent = apply_wan_call_locks(old, cfg={})
+    assert "wheelchair" not in sent and "Clock" in sent
+    assert "a wheelchair" in apply_wan_call_locks("Jo approaches in a wheelchair.", cfg={})
+
+
+def test_scene_and_shot_visual_constraints_reach_the_generated_graph():
+    from jiuwenswarm.server.runtime.designer.script_analysis import _normalize_llm_analysis
+    from jiuwenswarm.server.runtime.designer.smart_graph import build_smart_video_graph
+
+    source = {"characters": [{"id": "jo", "name": "Jo", "description": "adult"}],
+              "scenes": [{"id": "hall", "name": "Shelter Lobby", "visible_constraints": "Bare floor by the chair."}],
+              "clips": [{"action": "Jo accepts the tray", "on_screen": ["jo"], "setting_id": "hall",
+                         "visible_constraints": "One green tray ends in Jo's hands."}]}
+    analysis = _normalize_llm_analysis(source, {"user_prompt": "Jo accepts the tray."})
+    graph = build_smart_video_graph(project_id="test", prompt="Jo accepts the tray.", analysis=analysis)
+    by_id = {n["id"]: n["config"] for n in graph["nodes"]}
+    assert by_id["n_scene_1"]["visible_constraints"] == "Bare floor by the chair."
+    assert by_id["n_clip_1"]["visible_constraints"].splitlines() == [
+        "Bare floor by the chair.", "One green tray ends in Jo's hands.",
+    ]
+
+
+def test_cut_review_cannot_hide_a_failed_or_unchecked_requirement():
+    import json
+    checks = {name: {"verdict": "pass", "evidence": "Visible at the final frame."}
+              for name in continuity._CUT_CHECKS}
+    assert continuity._cut_assessment(json.dumps({"checks": checks}))["review_status"] == "passed"
+    del checks["occlusion"]
+    assert continuity._cut_assessment(json.dumps({"checks": checks}))["review_status"] == "unverified"
+    checks["empty_or_occupied_space"] = {"verdict": "fail", "evidence": "Wheelchair beside chair at midpoint."}
+    result = continuity._cut_assessment(json.dumps({"checks": checks}))
+    assert result["review_status"] == "issues_found" and "Wheelchair" in result["observations"]
+    assert continuity._cut_assessment("no visible failure")["review_status"] == "unverified"
+
+
+def test_explicit_one_clip_per_numbered_beat_excludes_setup_prose():
+    from jiuwenswarm.server.runtime.designer.pipeline.director_contract import _explicit_clip_count_from_prompt
+    words = "One six-second clip for each numbered beat. Establish the classroom. (1) Ask. (2) Listen."
+    assert _explicit_clip_count_from_prompt(words) == 2
+    assert _explicit_clip_count_from_prompt(words.replace("(2)", "(4)")) == 0
+    assert _explicit_clip_count_from_prompt("Show two props (1) and (2).") == 0

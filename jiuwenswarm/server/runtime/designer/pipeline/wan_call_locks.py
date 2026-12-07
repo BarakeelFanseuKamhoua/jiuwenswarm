@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from jiuwenswarm.server.runtime.designer.pipeline.reference_binding import (
@@ -34,6 +35,47 @@ def set_orientation_lock_clause(*, scene_specs: bool = False) -> str:
     )
 
 
+_VACANT_ACCESS_SPACE = re.compile(
+    r"\b(?:empty|open|clear|vacant|unoccupied)\s+wheelchair(?:[- ]accessible)?\s+(?:space|bay|area)\b"
+    r"|\bwheelchair\s+(?:space|bay|area)\s+(?:(?:is|stays|remains)\s+)?(?:empty|clear|vacant|unoccupied)\b"
+    r"|\b(?:kept|left)\s+(?:empty|clear|vacant)\s+for\s+(?:a\s+)?wheelchair\b", re.I,
+)
+_ACCESS_BAY = re.compile(r"\bwheelchair(?:[- ]accessible)?\s+(?:space|area|bay)\b", re.I)
+
+
+def _describe_floor(text: str) -> str:
+    text = re.sub(r"\b(?:kept|left)\s+(?:empty|clear|vacant)\s+for\s+(?:a\s+)?wheelchair\b",
+                  "kept unobstructed", text, flags=re.I)
+    return _ACCESS_BAY.sub("accessible floor area", _VACANT_ACCESS_SPACE.sub("unobstructed floor space", text))
+
+
+def visible_staging_prompt(text: str, cfg: dict, *, clip: bool) -> str:
+    """Keep declared screen facts present even if the leaf or VLM paraphrases them away."""
+    facts = str(cfg.get("visible_constraints") or "").strip()
+    additions = facts.splitlines()
+    if clip:
+        from jiuwenswarm.server.runtime.designer.pipeline.clip_story_state import infer_crowd_state
+
+        crowd = infer_crowd_state(cfg)
+        if crowd["hold"]:
+            additions.append(crowd["hold"])
+    for line in additions:
+        line = line.strip()
+        if line and line not in text and _describe_floor(line) not in text:
+            text += "\n" + line
+    if not _VACANT_ACCESS_SPACE.search(text):
+        return text
+    # A vacant bay describes floor, while an empty wheelchair describes a real object.
+    # Protect quoted dialogue and the assigned speech in older generated drafts.
+    dialogue = cfg.get("speech_by_character")
+    protected = [line for line in dialogue.values() if isinstance(line, str) and line] if isinstance(dialogue, dict) else []
+    if isinstance(cfg.get("speech_line"), str) and cfg["speech_line"]:
+        protected.append(cfg["speech_line"])
+    literals = [re.escape(line) for line in sorted(protected, key=len, reverse=True)]
+    spans = re.split("(" + "|".join(literals + [r'"[^"]*"', r"\u201c[^\u201d]*\u201d"]) + ")", text)
+    return "".join(part if i % 2 else _describe_floor(part) for i, part in enumerate(spans))
+
+
 def apply_image_call_locks(
     prompt: str,
     *,
@@ -55,10 +97,11 @@ def apply_image_call_locks(
     user_text = resolve_user_origin_prompt(cfg_map, "")
     text = user_text or str(prompt or "").strip()
     if cfg_map.get("is_scene_master") and not cfg_map.get("composed_scene") and not user_text:
-        from jiuwenswarm.server.runtime.designer.pipeline.location_views import PANORAMA_PROMPT
+        from jiuwenswarm.server.runtime.designer.pipeline.location_views import BEARINGS_PROMPT, PANORAMA_PROMPT
 
-        if not text.startswith(PANORAMA_PROMPT):
-            text = f"{PANORAMA_PROMPT}\n\n{text}"
+        text = visible_staging_prompt(text, cfg_map, clip=False)
+        if not text.startswith((BEARINGS_PROMPT, PANORAMA_PROMPT)):
+            text = f"{BEARINGS_PROMPT}\n\n{text}"
     if text:
         # Stamp last_* with what we send; keep durable user surfaces intact.
         _stamp_sent_prompt(
@@ -138,6 +181,8 @@ def apply_wan_call_locks(
     candidate = strip_reference_binding(candidate, cfg_map)
     if scene_staging and user_text:
         candidate = f"{candidate.rstrip()}\n\n{scene_staging}"
+    if not user_text:
+        candidate = visible_staging_prompt(candidate, cfg_map, clip=True)
     prepared = prepare_video_prompt(candidate, cfg=cfg_map, graph=graph)
     if slots is not None:
         prepared = append_reference_binding(

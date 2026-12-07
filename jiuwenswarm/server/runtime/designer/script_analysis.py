@@ -1322,6 +1322,8 @@ def _normalize_llm_analysis(
                 "id": sid,
                 "name": name,
                 "description": desc,
+                "visible_constraints": (sc["visible_constraints"].strip()[:600]
+                                        if isinstance(sc.get("visible_constraints"), str) else ""),
             }
         )
     norm_shots: list[dict[str, Any]] = []
@@ -1389,6 +1391,8 @@ def _normalize_llm_analysis(
             "clip_index": i,
             "title": str(sh.get("title") or ""),
             "action": str(sh.get("action") or "")[:500],
+            "visible_constraints": (sh["visible_constraints"].strip()[:600]
+                                    if isinstance(sh.get("visible_constraints"), str) else ""),
             "camera": str(sh.get("camera") or "medium / eye-level"),
             "character_ids": cids,
             "on_screen": on_screen or list(cids),
@@ -1639,6 +1643,8 @@ async def analyze_creative_brief(
             "Qwen image: lock identity+clothing; first setting clip = compose_from_character_specs, "
             "later same setting = edit_prior_image; prefer ≤2–3 people with refs. "
             "Clip prompt = this shot's motion and camera only. "
+            "When asked for one clip per numbered beat, use exactly those beats. Stage any preamble "
+            "within the first beat instead of adding an establishing clip. "
             "Explicit user N-shot / N分镜 is the only shot ceiling. "
             "Do not drop shots to fit a fixed count. "
         )
@@ -1657,6 +1663,12 @@ async def analyze_creative_brief(
             "Extract every on-screen human into characters[], including unnamed people and groups. "
             "A newcomer, returning classmate, guest, or other person introduced by relationship or action "
             "gets a distinct identity from people already on screen unless the brief identifies them as the same. "
+            "For each scene write visible_constraints in the story language: permanent landmarks and "
+            "reserved spaces described by the surface actually visible (bare floor, clear passage). "
+            "Omit hypothetical occupants and equipment from the environment description. For each shot "
+            "write its visible_constraints: which body parts the occluder exposes, who owns each unique "
+            "prop at both ends, which rows are occupied, and landmarks ahead of and behind the camera. "
+            "Keep featured wardrobe identifiers distinct from background costumes. Use only relevant facts. "
             "Include them in their entrance shot and preserve ongoing actors' identities. Track actual exits, "
             "partially visible people and one owner for each movable object through intercut settings. "
             "Group members who carry their own part of the story — a named person, a "
@@ -1715,7 +1727,7 @@ async def analyze_creative_brief(
                 '"clothing_parts":{"top":"...","bottom":"...","outerwear":"","footwear":"...",'
                 '"accessories":"","outfit":""}}],'
             '"clips":[{"clip_index":1,"title":"2-4 word clip name NEVER Shot N",'
-            '"action":"...","camera":"...","on_screen":["char_1"],'
+            '"action":"...","camera":"...","visible_constraints":"...","on_screen":["char_1"],'
             '"offscreen":[],"cast_actions":{"char_1":"..."},'
             '"blocking":{"landmark":"...","positions":[{"character_id":"char_1",'
             '"zone":"left|center|right|foreground|background","facing":"...",'
@@ -1725,7 +1737,7 @@ async def analyze_creative_brief(
             '"crowd_spec":{"present":true,"density":"sparse","placement":"background","note":"..."},'
             '"emotion":"setup","irreversible":"what is newly true at the end",'
             '"cast_states":{"char_1":{"wardrobe":"","emotion":"","presence":"on_screen"}}}],'
-            '"scenes":[{"id":"set_1","name":"2-6 word place label","description":"..."}],'
+            '"scenes":[{"id":"set_1","name":"2-6 word place label","description":"...","visible_constraints":"..."}],'
             '"target_clip_count":N'
             + (f',"target_duration_sec":{duration_sec}' if duration_sec else "")
             + (

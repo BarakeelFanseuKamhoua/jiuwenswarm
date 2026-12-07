@@ -152,6 +152,10 @@ def _explicit_clip_count_from_prompt(prompt: str) -> int:
     )
     if m2:
         return max(1, int(m2.group("n")))
+    if re.search(r"\b(?:one|1)\s+(?:[\w-]+\s+){0,3}(?:clip|shot)\s+(?:for each|per)\s+numbered beat\b", text, re.I):
+        labels = [int(s) for s in re.findall(r"\((\d{1,2})\)", text)]
+        if labels and labels == list(range(1, len(labels) + 1)):
+            return len(labels)
     return 0
 
 

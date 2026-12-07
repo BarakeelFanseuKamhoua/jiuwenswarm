@@ -21,6 +21,16 @@ PANORAMA_PROMPT = (
     "will project overlapping front, right, back and left camera views from this source. "
     "Use the following description for contents and style."
 )
+BEARINGS_PROMPT = (
+    "Draw one rectangular location sheet divided exactly in half both ways, edge to edge. "
+    "Four ordinary perspective photographs taken from the SAME camera point and height: "
+    "top left faces front, top right looks 90 degrees right, bottom left shows what was BEHIND "
+    "the original camera, bottom right looks 90 degrees left. Each photograph covers a little "
+    "over 90 degrees so adjacent views share the same corner. Straight verticals and horizon. "
+    "Anchor each wall to its own landmark, visible only in bearings facing it. Preserve empty "
+    "floor and walkways as clear surfaces. No labels, gutters, people, or movable story props. "
+    "The four panels are cropped individually for the video camera. Use the description below."
+)
 _LAYOUT_KEY = "workswarm_scene_layout"
 
 
@@ -66,27 +76,32 @@ def _save_verified_card(path: Path, projection: str) -> Path:
         import numpy as np
 
         sample = np.asarray(image.convert("RGB").resize((160, 80)), dtype=float)
+        verified = False
         if projection == "PANORAMA":
             # A strong discontinuity at the meridian would split the reverse view.
             seam_error = np.abs(sample[:, :1] - sample[:, -1:]).mean()
-            if seam_error > 45:
-                return path
+            verified = seam_error <= 45
             sheet = _perspective_sheet(image)
         else:
             tiles = [sample[y:y + 40, x:x + 80] for y in (0, 40) for x in (0, 80)]
-            if any(np.abs(a - b).mean() < 10 for i, a in enumerate(tiles) for b in tiles[i + 1:]):
-                return path
+            verified = projection == "GRID" and all(
+                np.abs(a - b).mean() >= 10 for i, a in enumerate(tiles) for b in tiles[i + 1:]
+            )
             sheet = image.convert("RGB")
         metadata = PngImagePlugin.PngInfo()
-        metadata.add_text(_LAYOUT_KEY, "four_bearings")
-        with NamedTemporaryFile(dir=path.parent, prefix="location_bearings_", suffix=".png",
+        if verified:
+            metadata.add_text(_LAYOUT_KEY, "four_bearings")
+        else:
+            # A usable forward photograph survives a bad seam or repeated panels.
+            sheet = sheet.crop((0, 0, max(1, sheet.width // 2), max(1, sheet.height // 2)))
+        with NamedTemporaryFile(dir=path.parent, prefix="location_bearings_" if verified else "location_front_", suffix=".png",
                                 delete=False) as output:
             sheet.save(output, "PNG", pnginfo=metadata)
             return Path(output.name)
 
 
 async def finish_location_card(ctx, path: Path, prompt: str) -> Path:
-    if not prompt.startswith(PANORAMA_PROMPT) or not path.is_file():
+    if not prompt.startswith((BEARINGS_PROMPT, PANORAMA_PROMPT)) or not path.is_file():
         return path
     from jiuwenswarm.server.runtime.designer.pipeline.scene_continuity import continuity_vision
 
@@ -96,12 +111,13 @@ async def finish_location_card(ctx, path: Path, prompt: str) -> Path:
             "PANORAMA requires a continuous spherical 360-degree image with visibly distinct walls "
             "or surroundings along its horizon and a wraparound seam. A wide rectilinear photograph "
             "is SINGLE. GRID requires exactly four edge-to-edge quadrants, distinct front/right/back/left "
-            "bearings, and agreeing shared landmarks. A repeated, inset or ambiguous layout is SINGLE. "
-            "Answer with exactly one word: PANORAMA, GRID or SINGLE.",
+            "bearings, and agreeing shared landmarks. If there are exactly four edge-to-edge quadrants "
+            "but they repeat views or disagree on landmarks answer UNVERIFIED_GRID. "
+            "Classify an ordinary single picture as SINGLE. Answer with just the classification.",
             "Classify this generated empty environment.", [str(path)],
         )
         kind = classification.strip().upper()
-        if kind in {"PANORAMA", "GRID"}:
+        if kind in {"PANORAMA", "GRID", "UNVERIFIED_GRID"}:
             return await asyncio.to_thread(_save_verified_card, path, kind)
     except Exception:
         logger.warning("Could not verify location bearings for %s; using the original image", path, exc_info=True)

@@ -9,6 +9,7 @@ Produce one character identity plate.
 - Copy the brief's Visual Style wording unchanged, so every character in the film carries the same style sentence.
 - Put one subject on the plate (the three views are one person). Exception: a group character (villagers, a team, passers-by) gets one group plate — draw the declared headcount as distinct people with varied faces, ages, and postures inside one shared costume family; never repeat one face.
 - Keep face, costume, and identifying features stable for later reference-to-video.
+- Reserve a story-identifying detail such as a sleeve, scarf or armband for its named wearer. When the brief calls for matching clothes, keep the specified features that distinguish the wearers.
 - Label order must match the downstream binding: character1, character2, and so on.
 - When a user reference already fixes the face or costume, keep it. Do not redesign it.
 - Do not paint the scene, write the storyboard, or generate a shot video.

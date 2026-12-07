@@ -119,6 +119,14 @@ async def scene_staging(
     paths = node_output_video_paths(ctx, parent)
     if not paths:
         raise ValueError(f"Render {parent} before continuing its scene in {node['id']}")
+    from jiuwenswarm.server.runtime.designer.pipeline.video_prompt_practice import resolve_user_origin_prompt
+    from jiuwenswarm.server.runtime.designer.pipeline.wan_call_locks import visible_staging_prompt
+
+    cfg = node.get("config") or {}
+    edit = resolve_user_origin_prompt(cfg)
+    if not edit:
+        intent = "\n".join(s for s in (cfg.get("camera"), cfg.get("clip_action")) if isinstance(s, str) and s)
+        prompt = visible_staging_prompt(prompt + ("\nStoryboard:\n" + intent if intent else ""), cfg, clip=True)
     prior_state = _read_cut_record(Path(paths[0]))
     if prior_state.get("observations"):
         prompt += "\n\nObserved ending and continuity review of the preceding same-scene shot:\n" + prior_state["observations"]
@@ -137,6 +145,10 @@ async def scene_staging(
         "With a location sheet, use the matching facing view and render a single continuous full frame. "
         "Keep each visible actor and prop anchored in the world as screen directions change. Distinguish "
         "an exit from a crop or occlusion; retain any background people visible from the new angle. "
+        "Correct discrepancies with the storyboard in the prior footage. Reserve the leads' identifying "
+        "clothes for the leads. Describe vacant areas by their visible surface and background people by "
+        "the seats or landmarks they occupy. For partial figures specify which body parts are visible. "
+        "For a reverse, a single-view reference establishes materials, not framing. "
         "Keep partial bodies hidden behind the specified landmark. Preserve object color, condition, "
         "quantity and who holds each item, until the requested action actually changes it. "
         "Preserve age, clothes, style, audio and exact dialogue of the authored next shot. Do not add "
@@ -145,9 +157,7 @@ async def scene_staging(
         "their own identity, including unnamed people; keep exited people out until their planned return. "
         "Carry one instance of each movable prop. Return only concise, filmable prose. Use uncertain details only if the brief supplies them."
     )
-    from jiuwenswarm.server.runtime.designer.pipeline.video_prompt_practice import resolve_user_origin_prompt
-
-    if resolve_user_origin_prompt(node.get("config") or {}):
+    if edit:
         system += (
             " The shot text is a user edit and will be sent verbatim. For this edit return just "
             "one complementary sentence on opening blocking, in the same language."
@@ -159,7 +169,7 @@ async def scene_staging(
             "For a reverse, exclude landmarks behind the new camera even if the draft mentions them. "
             "The video model will receive only the selected location view. State precisely which "
             "body parts and objects appear, and what foreground object conceals the rest. "
-            "If the card is a single view or lacks a usable grid, start with VIEW=FULL."
+            "This card has already been verified as four bearings. Choose a single quadrant."
         )
         if prior_state.get("view") in ("TL", "TR", "BL", "BR"):
             last = prior_state["view"]
@@ -218,6 +228,80 @@ def _crop_scene_view(source: Path, view: str, output_dir: Path) -> Path:
             return Path(output.name)
 
 
+def _crowd_reference_source(ctx, node):
+    """Follow only this location to the first visible group after its last exit."""
+    from jiuwenswarm.server.runtime.designer.pipeline.clip_story_state import infer_crowd_state
+
+    if infer_crowd_state(node.get("config") or {})["disposition"] not in {"in_frame", "background_hold"}:
+        return None
+    parents = scene_predecessors(ctx.graph)
+    nodes = {n["id"]: n for n in ctx.graph.get("nodes") or []}
+    parent = parents.get(node["id"])
+    anchor = None
+    while parent:
+        state = infer_crowd_state(nodes[parent].get("config") or {})["disposition"]
+        if state in {"exited", "empty"}:
+            break
+        if state in {"in_frame", "background_hold", "returned"}:
+            anchor = parent
+        if state == "returned":
+            break
+        parent = parents.get(parent)
+    return anchor
+
+
+def _crowd_still(video: Path, directory: Path, *, at_end: bool = False) -> Path:
+    import imageio_ffmpeg
+    from PIL import Image
+
+    reader = imageio_ffmpeg.read_frames(str(video), output_params=["-vf", "scale=768:-2"])
+    try:
+        meta = next(reader)
+        raw = next(reader, None)
+        if raw is None:
+            raise ValueError("No frame available for the background group reference")
+        if at_end:
+            for frame_bytes in reader:
+                raw = frame_bytes
+        frame = Image.frombytes("RGB", meta["size"], raw)
+    finally:
+        reader.close()
+    with NamedTemporaryFile(dir=directory, prefix="crowd_reference_", suffix=".jpg", delete=False) as output:
+        frame.save(output, "JPEG", quality=90)
+        return Path(output.name)
+
+
+async def _add_crowd_reference(ctx, node, attached, overrides):
+    from jiuwenswarm.server.runtime.designer.handlers.common import canvas_output_dir, node_output_video_paths
+    from jiuwenswarm.server.runtime.designer.pipeline.model_capacity import active_video_capacity
+    from jiuwenswarm.server.runtime.designer.pipeline.reference_binding import ReferenceSlot
+    from jiuwenswarm.server.runtime.designer.pipeline.video_prompt_practice import resolve_user_origin_prompt
+
+    if overrides.get("first_frame") or resolve_user_origin_prompt(node.get("config") or {}):
+        return
+    anchor = _crowd_reference_source(ctx, node)
+    if not anchor:
+        return
+    capacity = active_video_capacity()
+    if not capacity.supports_reference_images or len(attached) >= capacity.max_reference_images:
+        return
+    paths = node_output_video_paths(ctx, anchor)
+    if paths:
+        from jiuwenswarm.server.runtime.designer.pipeline.clip_story_state import infer_crowd_state
+
+        source = next(n for n in ctx.graph["nodes"] if n["id"] == anchor)
+        returned = infer_crowd_state(source.get("config") or {})["disposition"] == "returned"
+        try:
+            path = await asyncio.to_thread(_crowd_still, paths[0], canvas_output_dir(ctx.graph), at_end=returned)
+        except (OSError, RuntimeError, ValueError):
+            logger.warning("Could not read the optional background group reference from %s", anchor, exc_info=True)
+            return
+        attached.append(ReferenceSlot(len(attached) + 1, "other",
+                                     "established background group and placement only, use the storyboard camera",
+                                     path, anchor))
+        overrides["reference_images"] = [str(slot.path) for slot in attached]
+
+
 async def stage_clip_references(
     ctx: NodeExecutionContext, node: DesignerGraphNode, prompt: str, slots: list[ReferenceSlot],
     overrides: dict,
@@ -232,23 +316,24 @@ async def stage_clip_references(
 
     select_view = bool(scene and not overrides.get("first_frame") and verified_bearings(scene.path))
     staging = await scene_staging(ctx, node, prompt, scene.path if scene else None, select_view=select_view)
+    await _add_crowd_reference(ctx, node, attached, overrides)
     if not select_view:
         return staging, attached
-    view = "TL"
+    facing = str((node.get("config") or {}).get("view_key") or "").lower()
+    view = {"front": "TL", "right": "TR", "back": "BL", "left": "BR"}.get(facing, "TL")
     if staging:
         header, _, body = staging.partition("\n")
         match = re.fullmatch(r"VIEW\s*=\s*(TL|TR|BL|BR|FULL)", header.strip(), re.IGNORECASE)
-        if not match:
-            return staging, attached
-        if not body.strip():
-            raise ValueError("Vision selected a scene view without describing the shot")
-        staging, view = body.strip(), match[1].upper()
-    if view != "FULL":
-        panel = await asyncio.to_thread(_crop_scene_view, scene.path, view, canvas_output_dir(ctx.graph))
-        attached[scene.index - 1] = replace(scene, path=panel)
-        paths = list(overrides["reference_images"])
-        paths[scene.index - 1] = str(panel)
-        overrides["reference_images"] = paths
+        if match:
+            if not body.strip():
+                raise ValueError("Vision selected a scene view without describing the shot")
+            staging = body.strip()
+            if match[1].upper() != "FULL":
+                view = match[1].upper()
+    # Even a malformed reply must not pass a four-panel composite to a single shot.
+    panel = await asyncio.to_thread(_crop_scene_view, scene.path, view, canvas_output_dir(ctx.graph))
+    attached[scene.index - 1] = replace(scene, path=panel)
+    overrides["reference_images"] = [str(slot.path) for slot in attached]
     return staging, attached
 
 
@@ -258,6 +343,35 @@ def _read_cut_record(video: Path) -> dict:
         return record if isinstance(record, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+_CUT_CHECKS = ("background_people", "identity", "empty_or_occupied_space", "camera", "occlusion", "prop_custody")
+
+
+def _cut_assessment(reply: str) -> dict:
+    """Incomplete evidence stays unverified, including responses from older vision models."""
+    try:
+        data = json.loads(reply.removeprefix("```json").removesuffix("```").strip())
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict) or not isinstance(data.get("checks"), dict):
+        return {"review_status": "unverified", "observations": reply}
+    checks = {}
+    for category in _CUT_CHECKS:
+        check = data["checks"].get(category)
+        if not isinstance(check, dict):
+            continue
+        verdict, evidence = check.get("verdict"), check.get("evidence")
+        if verdict in ("pass", "fail", "uncertain", "inapplicable") and isinstance(evidence, str) and evidence.strip():
+            checks[category] = {"verdict": verdict, "evidence": evidence.strip()}
+    failures = [key for key, check in checks.items() if check["verdict"] == "fail"]
+    uncertain = len(checks) != len(_CUT_CHECKS) or any(c["verdict"] == "uncertain" for c in checks.values())
+    status = "issues_found" if failures else "unverified" if uncertain or not any(
+        c["verdict"] == "pass" for c in checks.values()
+    ) else "passed"
+    lines = [str(data.get("end_state") or ""), str(data.get("exits_transfers") or "")]
+    lines.extend(f"{key}: {checks[key]['evidence']}" for key in failures)
+    return {"review_status": status, "checks": checks, "observations": "\n".join(filter(None, lines))}
 
 
 async def review_rendered_cut(ctx, node, video: Path, prompt: str, slots) -> None:
@@ -284,18 +398,28 @@ async def review_rendered_cut(ctx, node, video: Path, prompt: str, slots) -> Non
             images.append(str(scene.path))
         sequence = ("First image is the earlier same-scene clip, second is the new render."
                     if paths else "First image is the opening render.")
-        observations = await continuity_vision(
-            ctx, sequence + " Each clip is in reading order ending at its last occupied cell. "
-            "Any final still image is the location reference. Review the actual pixels against the authored shot. "
-            "In the shot's language write 3 short lines: END STATE with each visible actor, their world location, "
-            "wardrobe, occluder and held objects; EXITS / TRANSFERS that are actually visible; "
-            "CUT CHECK listing identifiable camera, geometry, cast, duplication or handoff failures, "
-            "or 'no visible failure'. Mark uncertain or unseen details explicitly.",
-            prompt, images,
+        cfg = node.get("config") or {}
+        from jiuwenswarm.server.runtime.designer.pipeline.video_prompt_practice import resolve_user_origin_prompt
+        from jiuwenswarm.server.runtime.designer.pipeline.wan_call_locks import visible_staging_prompt
+
+        authored = resolve_user_origin_prompt(cfg) or visible_staging_prompt(
+            "\n".join(str(cfg[key]) for key in ("camera", "clip_action") if cfg.get(key)), cfg, clip=True,
         )
-        record["observations"] = observations
+        response = await continuity_vision(
+            ctx, sequence + " Each clip is in reading order ending at its last occupied cell. "
+            "Any final still image is the location reference. Score the pixels against the storyboard. "
+            "Check occupied seats in visible rows, changes in distinctive clothing, clear areas that gained "
+            "equipment, position of fixed landmarks across a reverse, exactly which body parts are exposed, "
+            "and prop count and ownership before and after a transfer. Distinguish a crop from an exit. "
+            "Return JSON with end_state, exits_transfers, and checks. In checks give each of "
+            + ", ".join(_CUT_CHECKS) + " its own object with verdict (pass, fail, uncertain or inapplicable) "
+            "and evidence naming a frame or landmark in the story language. An invisible landmark or tiny "
+            "prop cannot establish a pass. Use inapplicable only when the shot has no such requirement.",
+            f"Authored shot:\n{authored}\n\nGeneration prompt:\n{prompt}", images,
+        )
+        record.update(_cut_assessment(response))
         if callable(emit):
-            emit("stage", observations[:1800], "scene_continuity")
+            emit("stage", f"{record['review_status']}: {record['observations']}"[:1800], "scene_continuity")
     except Exception as exc:
         record["review_status"] = "unavailable"
         logger.warning("Visual review unavailable for %s: %s", nid, type(exc).__name__)

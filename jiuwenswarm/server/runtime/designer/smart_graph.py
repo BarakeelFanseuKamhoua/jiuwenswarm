@@ -1247,6 +1247,7 @@ def build_smart_video_graph(
                     "scene_specs": scene_specs_setting or None,
                     "spatial_lock": shot_spatial_scene,
                     "time_of_day_lock": tod if isinstance(tod, dict) else None,
+                    "visible_constraints": sc_rec.get("visible_constraints") or "",
                     "is_scene_master": True,
                     "generate": {"prompt": scene_prompt},
                     "prompt": scene_prompt,
@@ -1397,6 +1398,10 @@ def build_smart_video_graph(
             for x in (shot.get("already_done") or [])
             if str(x).strip()
         ]
+        visible_constraints = "\n".join(value for value in (
+            (scene_by_id.get(setting_id) or {}).get("visible_constraints"),
+            shot.get("visible_constraints"),
+        ) if isinstance(value, str) and value)
         # First shot of a setting must not inherit prior-room already_done notes.
         if not prev_shot_by_setting.get(setting_id):
             already_done = []
@@ -1538,6 +1543,7 @@ def build_smart_video_graph(
             "spatial_lock": shot_spatial,
             "occupancy": occupancy or None,
             "crowd_lock": crowd or None,
+            "visible_constraints": visible_constraints,
             "on_screen": list(focus_cids),
             "offscreen": list(shot.get("offscreen") or []),
             "cast_actions": cast_actions or None,
@@ -1638,6 +1644,7 @@ def build_smart_video_graph(
             "continuity_lock": consistency or None,
             "occupancy": occupancy or None,
             "crowd_lock": crowd or None,
+            "visible_constraints": visible_constraints,
             "already_done": already_done or None,
             "speech_line": speech_line,
             "speech_by_character": speech_by_character,
