@@ -227,3 +227,17 @@ async def test_cancelled_trigger_task_records_cancelled_and_reraises(
     assert not coordinator.is_active()
     assert context.node_run_env is None
 
+
+
+@pytest.mark.parametrize("source", ["leader", "canvas"])
+async def test_explicit_continuation_rechecks_billing_after_top_up(monkeypatch, source):
+    from jiuwenswarm.server.runtime.designer import model_tools
+
+    graph = _refused_graph()
+    coordinator = RunCoordinator(_Store(_failed_run()), "g_refused")
+    monkeypatch.setattr(model_tools, "_chat_billing_block", "402 Insufficient Balance")
+    async def execute(*args, **kwargs):
+        assert not model_tools.chat_model_billing_block()
+        return {"status": "completed"}
+    monkeypatch.setattr(coordinator, "_execute", execute)
+    assert await coordinator.start(graph, source=source) == {"status": "completed"}

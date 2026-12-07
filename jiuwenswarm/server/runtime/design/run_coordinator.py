@@ -53,6 +53,7 @@ from openjiuwen.agent_teams.workflow.engine.runtime import AbortSignal as _Abort
 from jiuwenswarm.common.schema.designer_graph import (
     RUN_SCHEMA_VERSION,
     RUN_TRIGGER_SOURCE_CANVAS,
+    RUN_TRIGGER_SOURCE_LEADER,
     DesignerExecutionGraph,
 )
 from jiuwenswarm.server.runtime.design.context import (
@@ -182,6 +183,12 @@ class RunCoordinator:
         """
         async with self._lock:
             self.heal_zombie_runs(graph)
+            if source in {RUN_TRIGGER_SOURCE_CANVAS, RUN_TRIGGER_SOURCE_LEADER}:
+                from jiuwenswarm.server.runtime.designer.model_tools import clear_chat_model_billing_block
+
+                # A new user-triggered run may follow a top-up. Workers in this
+                # trigger still share any fresh provider billing refusal.
+                clear_chat_model_billing_block()
             return await self._execute(
                 graph,
                 node_ids=node_ids,
