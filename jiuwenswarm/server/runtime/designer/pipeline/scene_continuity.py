@@ -127,6 +127,8 @@ async def scene_staging(
     if not edit:
         intent = "\n".join(s for s in (cfg.get("camera"), cfg.get("clip_action")) if isinstance(s, str) and s)
         prompt = visible_staging_prompt(prompt + ("\nStoryboard:\n" + intent if intent else ""), cfg, clip=True)
+        if cfg.get("user_beat"):
+            prompt += "\nAuthoritative user beat; it overrides any conflicting generated actions, counts and transfers:\n" + cfg["user_beat"]
     prior_state = _read_cut_record(Path(paths[0]))
     if prior_state.get("observations"):
         prompt += "\n\nObserved ending and continuity review of the preceding same-scene shot:\n" + prior_state["observations"]
@@ -169,9 +171,16 @@ async def scene_staging(
             "For a reverse, exclude landmarks behind the new camera even if the draft mentions them. "
             "The video model will receive only the selected location view. State precisely which "
             "body parts and objects appear, and what foreground object conceals the rest. "
-            "This card has already been verified as four bearings. Choose a single quadrant."
         )
-        if prior_state.get("view") in ("TL", "TR", "BL", "BR"):
+        candidates = bool(scene_image and Path(scene_image).name.endswith(".candidates.jpg"))
+        if candidates:
+            system += (
+                "These panels are candidate photographs. Their quadrant order does not establish their facing. "
+                "Choose a panel ONLY if its actual landmarks and camera direction match this shot. For a "
+                "reverse, require a new wall or entrance in view. If none qualifies, return VIEW=FULL "
+                "and describe the intended camera using the forward reference for materials only."
+            )
+        elif prior_state.get("view") in ("TL", "TR", "BL", "BR"):
             last = prior_state["view"]
             opposite = {"TL": "BL", "BL": "TL", "TR": "BR", "BR": "TR"}[last]
             system += (
@@ -222,7 +231,8 @@ def _crop_scene_view(source: Path, view: str, output_dir: Path) -> Path:
         right = width if x else width // 2
         bottom = height if y else height // 2
         panel = sheet.crop((x, y, right, bottom)).convert("RGB")
-        with NamedTemporaryFile(dir=output_dir, prefix=f"scene_view_{view}_", suffix=".jpg",
+        kind = "candidate" if source.name.endswith(".candidates.jpg") else "view"
+        with NamedTemporaryFile(dir=output_dir, prefix=f"scene_{kind}_{view}_", suffix=".jpg",
                                 delete=False) as output:
             panel.save(output, "JPEG", quality=95)
             return Path(output.name)
@@ -302,6 +312,31 @@ async def _add_crowd_reference(ctx, node, attached, overrides):
         overrides["reference_images"] = [str(slot.path) for slot in attached]
 
 
+def _bind_visible_cast(ctx, node, slots, overrides):
+    """Use the authored fragment description, reserving the portrait for the actor's reveal."""
+    from jiuwenswarm.server.runtime.designer.pipeline.video_prompt_practice import resolve_user_origin_prompt
+
+    cfg = node.get("config") or {}
+    fragments = cfg.get("fragment_only_cast")
+    if not isinstance(fragments, dict) or not fragments:
+        return slots
+    if (overrides.get("first_frame") or cfg.get("reference_call_mode") or resolve_user_origin_prompt(cfg)
+            or not (ctx.graph.get("metadata") or {}).get("director_composed_on_bootstrap")):
+        return slots
+    ids = {cid for cid, detail in fragments.items() if isinstance(detail, str) and detail.strip()}
+    portraits = set()
+    for source in ctx.graph.get("nodes") or []:
+        conf = source.get("config") or {}
+        if (node_pipeline(source) == "character" and conf.get("character_id") in ids
+                and not conf.get("combined_cast") and not conf.get("user_reference_path")):
+            portraits.add(source["id"])
+    kept = [slot for slot in slots if slot.role != "character" or slot.node_id not in portraits]
+    if not kept or len(kept) == len(slots):
+        return slots
+    overrides["reference_images"] = [str(slot.path) for slot in kept]
+    return [replace(slot, index=i) for i, slot in enumerate(kept, 1)]
+
+
 async def stage_clip_references(
     ctx: NodeExecutionContext, node: DesignerGraphNode, prompt: str, slots: list[ReferenceSlot],
     overrides: dict,
@@ -311,16 +346,25 @@ async def stage_clip_references(
     from jiuwenswarm.server.runtime.designer.pipeline.reference_binding import reindex_slots, scene_slot
 
     attached = reindex_slots(slots, overrides["reference_images"] or [])
+    attached = _bind_visible_cast(ctx, node, attached, overrides)
     scene = scene_slot(attached)
     from jiuwenswarm.server.runtime.designer.pipeline.location_views import verified_bearings
 
-    select_view = bool(scene and not overrides.get("first_frame") and verified_bearings(scene.path))
-    staging = await scene_staging(ctx, node, prompt, scene.path if scene else None, select_view=select_view)
+    sheet = scene.path if scene else None
+    candidates = None
+    if sheet and sheet.name.startswith("location_front_") and not overrides.get("first_frame"):
+        options = sheet.with_suffix(".candidates.jpg")
+        if options.is_file():
+            candidates = options
+    select_view = bool(sheet and not overrides.get("first_frame") and (candidates or verified_bearings(sheet)))
+    staging = await scene_staging(ctx, node, prompt, candidates or sheet, select_view=select_view)
     await _add_crowd_reference(ctx, node, attached, overrides)
     if not select_view:
         return staging, attached
     facing = str((node.get("config") or {}).get("view_key") or "").lower()
     view = {"front": "TL", "right": "TR", "back": "BL", "left": "BR"}.get(facing, "TL")
+    if candidates:
+        view = None
     if staging:
         header, _, body = staging.partition("\n")
         match = re.fullmatch(r"VIEW\s*=\s*(TL|TR|BL|BR|FULL)", header.strip(), re.IGNORECASE)
@@ -331,7 +375,9 @@ async def stage_clip_references(
             if match[1].upper() != "FULL":
                 view = match[1].upper()
     # Even a malformed reply must not pass a four-panel composite to a single shot.
-    panel = await asyncio.to_thread(_crop_scene_view, scene.path, view, canvas_output_dir(ctx.graph))
+    if view is None:
+        return staging, attached
+    panel = await asyncio.to_thread(_crop_scene_view, candidates or sheet, view, canvas_output_dir(ctx.graph))
     attached[scene.index - 1] = replace(scene, path=panel)
     overrides["reference_images"] = [str(slot.path) for slot in attached]
     return staging, attached
@@ -386,6 +432,8 @@ async def review_rendered_cut(ctx, node, video: Path, prompt: str, slots) -> Non
     scene = scene_slot(slots)
     view_match = re.match(r"scene_view_(TL|TR|BL|BR)_", scene.path.name) if scene else None
     record = {"shot": nid, "predecessor": parents.get(nid), "view": view_match[1] if view_match else None}
+    if scene and (candidate := re.match(r"scene_candidate_(TL|TR|BL|BR)_", scene.path.name)):
+        record["candidate_panel"] = candidate[1]
     emit = getattr(ctx, "emit_activity", None)
     try:
         paths = node_output_video_paths(ctx, parents[nid]) if nid in parents else []

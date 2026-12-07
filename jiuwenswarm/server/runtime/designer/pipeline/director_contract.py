@@ -131,6 +131,18 @@ def _cid_list(raw: Any, valid: set[str], by_name: dict[str, str] | None = None) 
     return out
 
 
+def numbered_clip_beats(text: str) -> list[str]:
+    """Extract only an explicitly declared one-clip-per-numbered-beat script."""
+    if not re.search(r"\b(?:one|1)\s+(?:[\w-]+\s+){0,3}(?:clip|shot)\s+(?:for each|per)\s+numbered beat\b", text, re.I):
+        return []
+    markers = list(re.finditer(r"\((\d{1,2})\)", text))
+    if [int(m[1]) for m in markers] != list(range(1, len(markers) + 1)):
+        return []
+    ends = [m.start() for m in markers[1:]] + [len(text)]
+    beats = [text[m.end():end].strip() for m, end in zip(markers, ends)]
+    return beats if all(beats) else []
+
+
 def _explicit_clip_count_from_prompt(prompt: str) -> int:
     """Honor explicit N-shot / N分镜 language only (language-agnostic count, not plot rules)."""
     text = prompt or ""
@@ -152,11 +164,7 @@ def _explicit_clip_count_from_prompt(prompt: str) -> int:
     )
     if m2:
         return max(1, int(m2.group("n")))
-    if re.search(r"\b(?:one|1)\s+(?:[\w-]+\s+){0,3}(?:clip|shot)\s+(?:for each|per)\s+numbered beat\b", text, re.I):
-        labels = [int(s) for s in re.findall(r"\((\d{1,2})\)", text)]
-        if labels and labels == list(range(1, len(labels) + 1)):
-            return len(labels)
-    return 0
+    return len(numbered_clip_beats(text))
 
 
 def is_placeholder_analysis(analysis: dict[str, Any] | None) -> bool:

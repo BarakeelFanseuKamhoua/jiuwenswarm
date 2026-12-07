@@ -1408,6 +1408,13 @@ def _normalize_llm_analysis(
         }
         if cast_actions:
             entry["cast_actions"] = cast_actions
+        fragments = sh.get("fragment_only_cast")
+        if isinstance(fragments, dict):
+            entry["fragment_only_cast"] = {
+                cid: detail.strip() for key, detail in fragments.items()
+                if isinstance(detail, str) and detail.strip()
+                and (cid := resolve_cast_token(key, valid_ids=valid_ids, by_name=by_name)) in on_screen
+            }
         from jiuwenswarm.server.runtime.designer.pipeline.storyboard_clip_state import (
             emotion_label,
         )
@@ -1668,6 +1675,8 @@ async def analyze_creative_brief(
             "Omit hypothetical occupants and equipment from the environment description. For each shot "
             "write its visible_constraints: which body parts the occluder exposes, who owns each unique "
             "prop at both ends, which rows are occupied, and landmarks ahead of and behind the camera. "
+            "If only a faceless fragment of a person is visible throughout the shot, also describe "
+            "the exposed detail and occluder in fragment_only_cast keyed by that person's ID. "
             "Keep featured wardrobe identifiers distinct from background costumes. Use only relevant facts. "
             "Include them in their entrance shot and preserve ongoing actors' identities. Track actual exits, "
             "partially visible people and one owner for each movable object through intercut settings. "

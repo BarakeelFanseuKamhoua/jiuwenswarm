@@ -54,10 +54,17 @@ def _llm_character_card(
 
     cid = str(raw.get("id") or f"char_{index}").strip() or f"char_{index}"
     name = str(raw.get("name") or cid).strip() or cid
+    earlier = next((c for c in prior if isinstance(c, dict) and str(c.get("id") or "") == cid), {})
+    established = normalize_clothing_parts(earlier.get("clothing_parts"))
+    parts = normalize_clothing_parts(raw.get("clothing_parts"))
+    description = str(raw.get("description") or earlier.get("description") or name)
+    if earlier.get("description") and any(parts.get(slot, value) != value for slot, value in established.items()):
+        description = str(earlier["description"])
+    parts.update(established)
     card: dict[str, Any] = {
         "id": cid,
         "name": name,
-        "description": str(raw.get("description") or name)[:600],
+        "description": description[:600],
     }
     from jiuwenswarm.server.runtime.designer.script_analysis import detect_cast_form
 
@@ -66,13 +73,6 @@ def _llm_character_card(
         card["cast_form"] = cast_form
     if group_size:
         card["cast_group_size"] = group_size[:40]
-    parts = normalize_clothing_parts(raw.get("clothing_parts"))
-    if not parts:
-        earlier = next(
-            (c for c in prior if isinstance(c, dict) and str(c.get("id") or "") == cid),
-            {},
-        )
-        parts = normalize_clothing_parts(earlier.get("clothing_parts"))
     if parts:
         card["clothing_parts"] = parts
     return card
@@ -916,6 +916,41 @@ _SCENE_DECLARATION_RETRY_RULE = (
 )
 
 
+_SHOT_VISIBILITY_RULE = (
+    "Retain the input setting IDs. For each existing beat copy source_clip_index from its input clip_index, and retain its "
+    "visible_constraints. Write those constraints in the story language for new beats: "
+    "which rows are occupied, which floor stays clear, distinctive clothing, landmarks in and "
+    "out of view, precisely exposed body parts, and the start and end owner of each unique prop "
+    "as applicable. For an actor visible ONLY as a faceless fragment throughout this shot, also "
+    "write fragment_only_cast as a mapping from their character ID to a short filmable sentence "
+    "naming the exposed sleeve, limb or prop and its occluder. Omit this entry when the face or "
+    "whole person appears at any point. Preserve established extras until their actual exit."
+)
+
+
+def _carry_shot_visibility(prior: list, revised: list) -> None:
+    """Keep per-beat facts through a Director rewrite, without sharing them between settings."""
+    by_index = {str(item.get("clip_index", i)): item for i, item in enumerate(prior, 1)
+                if isinstance(item, dict)}
+    for i, shot in enumerate(revised, 1):
+        source_id = shot.pop("source_clip_index", None)
+        inferred = source_id is None
+        if inferred and len(prior) == len(revised):
+            source_id = shot.get("clip_index", i)
+        source = by_index.get(str(source_id))
+        if not source or not source.get("setting_id") or source["setting_id"] != shot.get("setting_id"):
+            continue
+        # For older model replies without an explicit source, don't transfer a beat across a retime.
+        if inferred and source.get("timeline") and shot.get("timeline") != source["timeline"]:
+            continue
+        facts = [line.strip() for value in (source.get("visible_constraints"), shot.get("visible_constraints"))
+                 if isinstance(value, str) for line in value.splitlines() if line.strip()]
+        if facts:
+            shot["visible_constraints"] = "\n".join(dict.fromkeys(facts))
+        if "fragment_only_cast" not in shot and isinstance(source.get("fragment_only_cast"), dict):
+            shot["fragment_only_cast"] = dict(source["fragment_only_cast"])
+
+
 def _execution_graph_named_scenes(
     parsed: dict[str, Any], analysis: dict[str, Any]
 ) -> list[dict[str, Any]]:
@@ -944,6 +979,10 @@ def _execution_graph_named_scenes(
             if not name and existing and str(existing.get("name") or "").strip():
                 name = str(existing["name"])
             entry = dict(sc)
+            if existing and existing.get("visible_constraints"):
+                facts = [part for part in (existing["visible_constraints"], sc.get("visible_constraints"))
+                         if isinstance(part, str) and part.strip()]
+                entry["visible_constraints"] = "\n".join(dict.fromkeys(facts))
             entry["id"] = sid
             entry["name"] = name
             if desc:
@@ -1532,7 +1571,8 @@ class Director:
                 + CLOTHING_PARTS_RULE
                 + "Copy the approved Brief's visual style exactly into style_lock; never "
                 "substitute a model or leaf default. "
-                "Different setting_id = DIFFERENT place (distinct architecture). "
+                + _SHOT_VISIBILITY_RULE
+                + " Different setting_id = DIFFERENT place (distinct architecture). "
                 "Group shots by setting_id. Shots are consecutive TIME windows that "
                 "concatenate to the film — each action is THAT window in FULL DETAIL "
                 "(blocking, speech, clothing, camera); do not paste the entire user "
@@ -1675,6 +1715,7 @@ class Director:
                         shot["speech_line"] = str(shot.get("speech_line"))
                     cleaned.append(shot)
                 if cleaned:
+                    _carry_shot_visibility(shots, cleaned)
                     shots = cleaned
                     analysis["clips"] = cleaned
                     source = "llm"
@@ -1916,7 +1957,10 @@ class Director:
                 + CLOTHING_PARTS_RULE
                 + "MUST include scenes[] — one entry per distinct setting_id: id, a "
                 "2-6 word place name, and a description. Every shot's setting_id "
-                "must appear in scenes[]. "
+                "must appear in scenes[]. Each scene's visible_constraints preserves its fixed "
+                "landmarks and vacant surfaces. "
+                + _SHOT_VISIBILITY_RULE
+                + " "
                 "MUST include shots[] grouped by setting_id (distinct places). "
                 "Shots are consecutive TIME windows that concatenate to the film. "
                 "Each shot.action is THAT window only — do not paste the user prompt "
@@ -1971,6 +2015,7 @@ class Director:
                     "style_lock": analysis.get("style_lock"),
                     "characters": characters,
                     "current_shots": shots,
+                    "current_scenes": analysis.get("scenes") or [],
                     "target_clip_count": shot_ceiling or analysis.get("target_clip_count"),
                     "rule": (
                         "Keep every distinct shot from the approved storyboard. "
@@ -2051,6 +2096,7 @@ class Director:
                     "the execution graph.",
                     code=LLM_API_ERROR,
                 )
+            _carry_shot_visibility(shots, cleaned)
             shots = cleaned
             source = "llm"
             analysis["source"] = "llm"

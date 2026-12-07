@@ -196,6 +196,46 @@ def _execution_graph_bootstrap() -> dict:
 
 
 @pytest.mark.asyncio
+async def test_scene_and_shot_facts_survive_both_director_rewrites(monkeypatch):
+    graph = _execution_graph_bootstrap()
+    graph["description"] = "Silent film. Lead reads aloud silently."
+    analysis = graph["metadata"]["script_analysis"]
+    analysis["scenes"][0]["visible_constraints"] = "Bare floor beside the desk."
+    analysis["clips"][0]["visible_constraints"] = "One key stays with the reader."
+    reply = json.loads(_execution_graph_reply("set_1", declare_it=True))
+    reply["clips"][0]["source_clip_index"] = 1
+    reply["clips"][0]["speech_line"] = "Thank you."
+    _scripted_model(monkeypatch, [json.dumps(reply), json.dumps(reply)])
+    director = orchestration.Director()
+    await director.author_storyboard(graph)
+    await director.design_execution_graph(graph)
+    clip = next(n for n in graph["nodes"] if n["id"] == "n_clip_1")
+    assert clip["config"]["visible_constraints"].splitlines() == [
+        "Bare floor beside the desk.", "One key stays with the reader.",
+    ]
+
+
+def test_retimed_and_interleaved_beats_carry_only_matching_source_facts():
+    prior = [{"clip_index": 1, "setting_id": "hall", "timeline": "0-5s", "visible_constraints": "Clear floor."},
+             {"clip_index": 2, "setting_id": "yard", "visible_constraints": "Occupied bench."}]
+    revised = [{"clip_index": 1, "source_clip_index": 2, "setting_id": "yard"},
+               {"clip_index": 2, "source_clip_index": 1, "setting_id": "hall", "timeline": "5-9s"},
+               {"clip_index": 3, "source_clip_index": 1, "setting_id": "yard"}]
+    orchestration._carry_shot_visibility(prior, revised)
+    assert [s.get("visible_constraints") for s in revised] == ["Occupied bench.", "Clear floor.", None]
+
+
+def test_cast_rewrite_preserves_approved_base_costume_while_adding_unspecified_slots():
+    earlier = {"id": "t", "description": "Teacher in navy.", "clothing_parts": {"top": "navy shirt"}}
+    rewritten = {"id": "t", "description": "Teacher in cream.", "clothing_parts": {
+        "top": "cream blouse", "footwear": "dark shoes",
+    }}
+    card = orchestration._llm_character_card(rewritten, 1, [earlier])
+    assert card["clothing_parts"] == {"top": "navy shirt", "footwear": "dark shoes"}
+    assert card["description"] == "Teacher in navy."
+
+
+@pytest.mark.asyncio
 async def test_execution_graph_reasks_once_when_shots_cite_undeclared_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

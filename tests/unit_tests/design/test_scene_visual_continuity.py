@@ -228,6 +228,34 @@ def test_repeated_grid_and_broken_panorama_seam_provide_a_single_flat_view(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("selection", ["TR", "FULL", "invalid"])
+async def test_partial_grid_sends_only_a_supported_view_or_the_safe_forward_photo(tmp_path, monkeypatch, selection):
+    from jiuwenswarm.server.runtime.designer.handlers import common
+    from jiuwenswarm.server.runtime.designer.pipeline import location_views as views
+    from jiuwenswarm.server.runtime.designer.pipeline.reference_binding import ReferenceSlot
+    raw = tmp_path / "grid.png"
+    grid = Image.new("RGB", (240, 120), "red")
+    grid.paste("blue", (120, 0, 240, 60))
+    grid.save(raw)
+    card = views._save_verified_card(raw, "UNVERIFIED_GRID")
+    assert not views.verified_bearings(card)
+    slot = ReferenceSlot(1, "scene", "Library", card)
+    overrides = {"reference_images": [str(card)], "first_frame": None}
+    model = AsyncMock(return_value=f"VIEW={selection}\nFrom the desk, face the door.")
+    monkeypatch.setattr(continuity, "scene_staging", model)
+    monkeypatch.setattr(common, "canvas_output_dir", lambda g: tmp_path)
+    _, bound = await continuity.stage_clip_references(SimpleNamespace(graph={"nodes": []}), clip(2), "Reverse", [slot], overrides)
+    assert model.await_args.args[3] == card.with_suffix(".candidates.jpg")
+    assert overrides["reference_images"] == [str(bound[0].path)]
+    if selection == "TR":
+        assert bound[0].path.name.startswith("scene_candidate_TR_")
+        with Image.open(bound[0].path) as selected:
+            assert selected.getpixel((30, 30))[2] > 245
+    else:
+        assert bound[0].path == card
+
+
+@pytest.mark.asyncio
 async def test_review_follows_scene_predecessor_and_persists_observed_state(tmp_path, monkeypatch):
     from jiuwenswarm.server.runtime.designer.handlers import common
     nodes = [clip(1, "hall"), clip(2, "garden"), clip(3, "hall")]
@@ -258,6 +286,27 @@ def test_rumor_scene_occupancy_survives_a_visual_rewrite():
     actual = apply_wan_call_locks("The class waits.", scene_staging="Eli slides the note.", cfg=cfg)
     assert "a dozen" in actual and "Only one mustard sweater" in actual
     assert apply_wan_call_locks(actual, cfg=cfg) == actual
+
+
+def test_fragment_only_entrance_keeps_scene_and_restores_portrait_for_reveal(tmp_path):
+    from jiuwenswarm.server.runtime.designer.pipeline.reference_binding import ReferenceSlot
+    from jiuwenswarm.server.runtime.designer.pipeline.wan_call_locks import visible_staging_prompt
+
+    source = {"id": "portrait", "config": {"pipeline": "character", "character_id": "guest"}}
+    ctx = SimpleNamespace(graph={"nodes": [source], "metadata": {"director_composed_on_bootstrap": True}})
+    slots = [ReferenceSlot(1, "character", "Guest", tmp_path / "guest.png", "portrait"),
+             ReferenceSlot(2, "scene", "Porch", tmp_path / "porch.png", "porch")]
+    entry = clip(1, "porch")
+    line = "Only a mustard sleeve and the cane tip show at the pillar."
+    entry["config"]["fragment_only_cast"] = {"guest": line}
+    overrides = {"first_frame": None, "reference_images": [str(s.path) for s in slots]}
+    kept = continuity._bind_visible_cast(ctx, entry, slots, overrides)
+    assert [(s.index, s.role) for s in kept] == [(1, "scene")]
+    assert overrides["reference_images"] == [str(slots[1].path)]
+    assert line in visible_staging_prompt("Street camera.", entry["config"], clip=True)
+    assert continuity._bind_visible_cast(ctx, clip(2, "porch"), slots, {}) == slots
+    source["config"]["user_reference_path"] = "uploaded.png"
+    assert continuity._bind_visible_cast(ctx, entry, slots, {}) == slots
 
 
 def test_crowd_anchor_stays_in_scene_and_respects_exit_return_and_crop():
@@ -351,3 +400,17 @@ def test_explicit_one_clip_per_numbered_beat_excludes_setup_prose():
     assert _explicit_clip_count_from_prompt(words) == 2
     assert _explicit_clip_count_from_prompt(words.replace("(2)", "(4)")) == 0
     assert _explicit_clip_count_from_prompt("Show two props (1) and (2).") == 0
+
+
+def test_authored_numbered_handoff_reaches_the_clip_when_the_planner_invents_a_second_box():
+    from jiuwenswarm.server.runtime.designer.script_analysis import _normalize_llm_analysis
+    from jiuwenswarm.server.runtime.designer.smart_graph import build_smart_video_graph
+    prompt = "One clip per numbered beat. (1) Jo stacks boxes. (2) Jo hands them a box."
+    source = {"characters": [{"id": "jo", "name": "Jo", "description": "Adult volunteer"}],
+              "scenes": [{"id": "pantry", "name": "Church Pantry"}],
+              "clips": [{"action": action, "setting_id": "pantry", "on_screen": ["jo"]} for action in
+                        ["Jo stacks boxes.", "Jo hands one helper a box and then gets another box."]]}
+    analysis = _normalize_llm_analysis(source, {"user_prompt": prompt})
+    graph = build_smart_video_graph(project_id="test", prompt=prompt, analysis=analysis)
+    cfg = next(n["config"] for n in graph["nodes"] if n["id"] == "n_clip_2")
+    assert cfg["clip_action"] == cfg["user_beat"] == "Jo hands them a box."

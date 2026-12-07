@@ -97,7 +97,14 @@ def _save_verified_card(path: Path, projection: str) -> Path:
         with NamedTemporaryFile(dir=path.parent, prefix="location_bearings_" if verified else "location_front_", suffix=".png",
                                 delete=False) as output:
             sheet.save(output, "PNG", pnginfo=metadata)
-            return Path(output.name)
+            card = Path(output.name)
+        if not verified and projection in {"GRID", "UNVERIFIED_GRID"}:
+            # The grid can still contain a usable side or reverse among repeated views.
+            # Keep it separate from the forward-only reference actually sent to video.
+            options = image.convert("RGB")
+            options.thumbnail((1920, 1920))
+            options.save(card.with_suffix(".candidates.jpg"), "JPEG", quality=92)
+        return card
 
 
 async def finish_location_card(ctx, path: Path, prompt: str) -> Path:

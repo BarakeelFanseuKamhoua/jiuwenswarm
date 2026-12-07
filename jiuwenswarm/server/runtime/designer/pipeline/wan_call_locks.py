@@ -54,11 +54,17 @@ def visible_staging_prompt(text: str, cfg: dict, *, clip: bool) -> str:
     facts = str(cfg.get("visible_constraints") or "").strip()
     additions = facts.splitlines()
     if clip:
+        beat = cfg.get("user_beat")
+        if isinstance(beat, str) and beat.strip() and beat.strip() not in text:
+            additions.append("Follow the authored beat exactly: " + beat.strip())
         from jiuwenswarm.server.runtime.designer.pipeline.clip_story_state import infer_crowd_state
 
         crowd = infer_crowd_state(cfg)
         if crowd["hold"]:
             additions.append(crowd["hold"])
+        fragments = cfg.get("fragment_only_cast")
+        if isinstance(fragments, dict):
+            additions.extend(line for line in fragments.values() if isinstance(line, str))
     for line in additions:
         line = line.strip()
         if line and line not in text and _describe_floor(line) not in text:

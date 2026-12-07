@@ -1272,6 +1272,9 @@ def build_smart_video_graph(
             edges.append(_edge(f"e_{src}_{scene_nid}", src, scene_nid))
 
     shot_ids: list[str] = []
+    from jiuwenswarm.server.runtime.designer.pipeline.director_contract import numbered_clip_beats
+
+    user_beats = numbered_clip_beats(prompt_text)
     prev_shot_global = ""
     prev_shot_by_setting: dict[str, str] = {}
     camera_cycle = (
@@ -1282,6 +1285,9 @@ def build_smart_video_graph(
     )
     for shot in shots:
         idx = int(shot.get("clip_index") or (len(shot_ids) + 1))
+        user_beat = user_beats[idx - 1] if len(user_beats) == len(shots) and 0 < idx <= len(user_beats) else ""
+        if user_beat:
+            shot = {**shot, "action": user_beat, "clip_prompt": user_beat}
         shot_id = f"n_clip_{idx}"
         shot_ids.append(shot_id)
         setting_id = str(shot.get("setting_id") or "set_1").strip() or "set_1"
@@ -1544,6 +1550,7 @@ def build_smart_video_graph(
             "occupancy": occupancy or None,
             "crowd_lock": crowd or None,
             "visible_constraints": visible_constraints,
+            "fragment_only_cast": shot.get("fragment_only_cast"),
             "on_screen": list(focus_cids),
             "offscreen": list(shot.get("offscreen") or []),
             "cast_actions": cast_actions or None,
@@ -1623,6 +1630,7 @@ def build_smart_video_graph(
             "clip_index": idx,
             "shot_title": shot.get("title"),
             "clip_action": action,
+            "user_beat": user_beat,
             "timeline": timeline,
             "camera": camera,
             "setting_id": setting_id,
@@ -1645,6 +1653,7 @@ def build_smart_video_graph(
             "occupancy": occupancy or None,
             "crowd_lock": crowd or None,
             "visible_constraints": visible_constraints,
+            "fragment_only_cast": shot.get("fragment_only_cast"),
             "already_done": already_done or None,
             "speech_line": speech_line,
             "speech_by_character": speech_by_character,
