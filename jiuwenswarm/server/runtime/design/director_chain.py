@@ -212,6 +212,9 @@ async def run_director_chain(
         meta = dict(composed.get("metadata") or {})
         meta["director_composed_on_bootstrap"] = True
         composed["metadata"] = meta
+        from jiuwenswarm.server.runtime.designer.previs.planner import prepare
+
+        await prepare(composed)
     except DesignerLlmError as exc:
         raise DirectorChainError(str(exc.user_message or exc)) from exc
     except DirectorChainError:

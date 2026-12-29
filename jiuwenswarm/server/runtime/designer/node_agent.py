@@ -934,6 +934,7 @@ class DesignerGraphToolkit:
             result = await generate_clip_video(
                 prompt=text,
                 save_dir=str(self._media_save_dir()),
+                motion_context=(graph, node),
                 first_frame=overrides["first_frame"],
                 reference_images=overrides["reference_images"],
                 reference_file=reference_file,

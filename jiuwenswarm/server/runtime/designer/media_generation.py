@@ -18,6 +18,7 @@ Any other endpoint is reported by ``generation_problem`` before generation start
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import base64
 import logging
 import mimetypes
@@ -306,6 +307,7 @@ class DesignerVideoRequest:
     aspect_ratio: str
     resolution: str
     duration: int = 5
+    motion_context: tuple[dict, dict] | None = dataclasses.field(default=None, kw_only=True, repr=False, compare=False)
     first_frame: str | None = None
     reference_images: tuple[str, ...] = ()
     reference_file: str | None = None
@@ -323,6 +325,12 @@ async def generate_video(request: DesignerVideoRequest, *, save_dir: str | None 
     if error:
         return {"error": error}
     first_frame = image_uri(request.first_frame)
+    if request.motion_context and (request.motion_context[0].get("metadata") or {}).get("previs"):
+        from jiuwenswarm.server.runtime.designer.previs.motion import generate
+
+        guided = await generate(target, request, refs, save_dir)
+        if guided is not None:
+            return guided
     if request.first_frame and not first_frame:
         return {"error": f"[ERROR]: first frame {request.first_frame!r} is not a readable image file or URL."}
     video_request = gen_toolkits.VideoRequest(

@@ -635,6 +635,7 @@ async def generate_clip_video(
     model: str | None = None,
     force_reference_mode: bool = False,
     node_label: str = "",
+    motion_context: tuple[dict, dict] | None = None,
 ) -> dict[str, Any]:
     """Call the Settings > Agent video model and wait for the clip. Tests monkeypatch this function.
 
@@ -664,6 +665,7 @@ async def generate_clip_video(
             aspect_ratio=aspect_ratio,
             resolution=resolution,
             duration=clamped_duration,
+            motion_context=motion_context,
             first_frame=first_frame,
             reference_images=tuple(reference_images or ()),
             reference_file=reference_file,
@@ -788,6 +790,7 @@ class ClipNodeHandler:
             result = await generate_clip_video(
                 prompt,
                 save_dir=str(canvas_output_dir(graph if isinstance(graph, dict) else None)),
+                motion_context=(graph, node),
                 first_frame=overrides["first_frame"],
                 reference_images=overrides["reference_images"],
                 reference_file=reference_file,
